@@ -78,6 +78,25 @@ def _make_transport(hosts_map: dict, verify: bool = False):
 make_transport = _make_transport
 
 
+def build_proxy_kwargs(proxy_url: str) -> dict:
+    """构造 httpx.AsyncClient 的代理参数，兼容 httpx<0.28 的 proxies 与 >=0.28 的 proxy。
+
+    httpx 0.28 起移除了 proxies 参数（改为 proxy），直接使用旧参数会导致执行崩溃。
+    """
+    if not proxy_url:
+        return {}
+    if "://" not in proxy_url:
+        proxy_url = "http://" + proxy_url
+    import httpx as _httpx_mod
+    try:
+        _major, _minor = (int(x) for x in _httpx_mod.__version__.split(".")[:2])
+    except (ValueError, AttributeError):
+        return {"proxies": {"all://": proxy_url}}   # 无法解析版本时走旧参数
+    if (_major, _minor) >= (0, 28):
+        return {"proxy": proxy_url}
+    return {"proxies": {"all://": proxy_url}}
+
+
 class ApiExecutor:
 
     async def _run_setup_cases(
@@ -225,7 +244,7 @@ class ApiExecutor:
 
         if proxy_url and "://" not in proxy_url:
             proxy_url = "http://" + proxy_url
-        _proxy_kwargs = {"proxies": {"all://": proxy_url}} if proxy_url else {}
+        _proxy_kwargs = build_proxy_kwargs(proxy_url)
         _transport = _make_transport(hosts_map, verify=False)
         async with httpx.AsyncClient(transport=_transport, verify=False, timeout=30.0, **_proxy_kwargs) as client:
 

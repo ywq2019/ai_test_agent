@@ -979,48 +979,59 @@ async def execute_data_driven(
 
         ws_cid = f"api_exec_{project_id}"
 
-        async with async_session_maker() as s:
-            sq = select(CustomScript).where(
-                _or(CustomScript.project_id == project_id, CustomScript.project_id == None)
-            )
-            custom_scripts = [_script_dict(sc) for sc in (await s.execute(sq)).scalars()]
+        try:
+            async with async_session_maker() as s:
+                sq = select(CustomScript).where(
+                    _or(CustomScript.project_id == project_id, CustomScript.project_id == None)
+                )
+                custom_scripts = [_script_dict(sc) for sc in (await s.execute(sq)).scalars()]
 
-        # 每行数据注入 var_store，执行一次
-        all_results = []
-        for i, row in enumerate(rows):
-            # 把 CSV 列名作为 var_store 传给执行器
-            case_with_row = {**case_dict}
-            summary = await api_executor.execute_cases(
-                proj_dict, [case_with_row],
-                progress_cb=None,
-                custom_scripts=custom_scripts,
-                extra_var_store=row,  # CSV 行数据注入
-            )
-            result = summary["results"][0] if summary["results"] else {}
-            result["_csv_row"] = row
-            result["_row_index"] = i + 1
-            all_results.append(result)
+            # 每行数据注入 var_store，执行一次
+            all_results = []
+            for i, row in enumerate(rows):
+                # 把 CSV 列名作为 var_store 传给执行器
+                case_with_row = {**case_dict}
+                summary = await api_executor.execute_cases(
+                    proj_dict, [case_with_row],
+                    progress_cb=None,
+                    custom_scripts=custom_scripts,
+                    extra_var_store=row,  # CSV 行数据注入
+                )
+                result = summary["results"][0] if summary["results"] else {}
+                result["_csv_row"] = row
+                result["_row_index"] = i + 1
+                all_results.append(result)
 
-        passed = sum(1 for r in all_results if r.get("status") == "passed")
-        async with async_session_maker() as s:
-            report = ApiTestReport(
-                project_id=project_id, project_name=proj.name, report_type="data_driven",
-                total=len(all_results), passed=passed, failed=len(all_results) - passed,
-                summary={"pass_rate": round(passed / len(all_results) * 100, 1), "rows": len(rows)},
-                details=all_results,
-                created_by=current_user.username,
-            )
-            s.add(report)
-            await s.commit()
-            await s.refresh(report)
+            passed = sum(1 for r in all_results if r.get("status") == "passed")
+            async with async_session_maker() as s:
+                report = ApiTestReport(
+                    project_id=project_id, project_name=proj.name, report_type="data_driven",
+                    total=len(all_results), passed=passed, failed=len(all_results) - passed,
+                    summary={"pass_rate": round(passed / len(all_results) * 100, 1), "rows": len(rows)},
+                    details=all_results,
+                    created_by=current_user.username,
+                )
+                s.add(report)
+                await s.commit()
+                await s.refresh(report)
 
-        await ws_manager.broadcast(
-            {"type": "api_exec_done", "total": len(all_results), "passed": passed,
-             "failed": len(all_results) - passed,
-             "pass_rate": round(passed / len(all_results) * 100, 1),
-             "results": all_results, "report_id": report.id},
-            client_id=ws_cid,
-        )
+            await ws_manager.broadcast(
+                {"type": "api_exec_done", "total": len(all_results), "passed": passed,
+                 "failed": len(all_results) - passed,
+                 "pass_rate": round(passed / len(all_results) * 100, 1),
+                 "results": all_results, "report_id": report.id},
+                client_id=ws_cid,
+            )
+        except Exception as e:
+            # 任何异常都必须通知前端结束"执行中"状态，避免页面永久卡住
+            logger.error(f"[exec] 数据驱动执行异常: {e}", exc_info=True)
+            try:
+                await ws_manager.broadcast(
+                    {"type": "api_exec_error", "message": f"执行异常: {e}"},
+                    client_id=ws_cid,
+                )
+            except Exception:
+                pass
 
     background_tasks.add_task(_bg)
     return {"message": f"数据驱动执行已启动，共 {len(rows)} 行数据", "rows": len(rows), "ws_client_id": f"api_exec_{project_id}"}
@@ -1049,60 +1060,71 @@ async def execute_api_cases(
 
         ws_cid = f"api_exec_{project_id}"
 
-        async with async_session_maker() as s:
-            q = select(ApiCase).where(ApiCase.project_id == project_id)
-            if case_ids:
-                q = q.where(ApiCase.id.in_(case_ids))
-            cases = [_case_dict(c) for c in (await s.execute(q)).scalars().all()]
-            sq = select(CustomScript).where(
-                _or(CustomScript.project_id == project_id, CustomScript.project_id == None)
-            )
-            custom_scripts = [_script_dict(sc) for sc in (await s.execute(sq)).scalars()]
-
-        async def progress_cb(p):
-            await ws_manager.broadcast({"type": "api_exec_progress", **p}, client_id=ws_cid)
-
-        summary = await api_executor.execute_cases(proj_dict, cases, progress_cb, custom_scripts=custom_scripts)
-
-        # 持久化执行链中提取的全局变量，归属到当前项目的工作空间
         try:
-            from skills.param_resolver import flush_global_vars
-            await flush_global_vars(source_project=proj.name, workspace_id=proj.workspace_id)
-        except Exception as _fe:
-            logger.warning(f"[exec] flush_global_vars 失败: {_fe}")
-
-        async with async_session_maker() as s:
-            report = ApiTestReport(
-                project_id=project_id, project_name=proj.name, report_type="unit",
-                total=summary["total"], passed=summary["passed"], failed=summary["failed"],
-                summary={"pass_rate": summary["pass_rate"]}, details=summary["results"],
-                created_by=current_user.username,
-            )
-            s.add(report)
-            await s.commit()
-            await s.refresh(report)
-
-        await ws_manager.broadcast(
-            {"type": "api_exec_done", "report_id": report.id, **summary}, client_id=ws_cid,
-        )
-
-        # 执行完成通知
-        try:
-            from tools.config import settings
-            if settings.ALERT_WEBHOOK_URL:
-                from tools.alerter import fire_alert
-                passed = summary["passed"]
-                total = summary["total"]
-                pass_rate = summary["pass_rate"]
-                icon = "✅" if summary["failed"] == 0 else "⚠️"
-                fire_alert(
-                    f"> **项目**：{proj.name}\n\n"
-                    f"> **结果**：通过率 {pass_rate}%（{passed}/{total}）",
-                    title=f"{icon} 接口测试执行完成",
-                    fingerprint=f"api_exec_{report.id}",
+            async with async_session_maker() as s:
+                q = select(ApiCase).where(ApiCase.project_id == project_id)
+                if case_ids:
+                    q = q.where(ApiCase.id.in_(case_ids))
+                cases = [_case_dict(c) for c in (await s.execute(q)).scalars().all()]
+                sq = select(CustomScript).where(
+                    _or(CustomScript.project_id == project_id, CustomScript.project_id == None)
                 )
-        except Exception as _ne:
-            logger.warning(f"[exec] 通知失败: {_ne}")
+                custom_scripts = [_script_dict(sc) for sc in (await s.execute(sq)).scalars()]
+
+            async def progress_cb(p):
+                await ws_manager.broadcast({"type": "api_exec_progress", **p}, client_id=ws_cid)
+
+            summary = await api_executor.execute_cases(proj_dict, cases, progress_cb, custom_scripts=custom_scripts)
+
+            # 持久化执行链中提取的全局变量，归属到当前项目的工作空间
+            try:
+                from skills.param_resolver import flush_global_vars
+                await flush_global_vars(source_project=proj.name, workspace_id=proj.workspace_id)
+            except Exception as _fe:
+                logger.warning(f"[exec] flush_global_vars 失败: {_fe}")
+
+            async with async_session_maker() as s:
+                report = ApiTestReport(
+                    project_id=project_id, project_name=proj.name, report_type="unit",
+                    total=summary["total"], passed=summary["passed"], failed=summary["failed"],
+                    summary={"pass_rate": summary["pass_rate"]}, details=summary["results"],
+                    created_by=current_user.username,
+                )
+                s.add(report)
+                await s.commit()
+                await s.refresh(report)
+
+            await ws_manager.broadcast(
+                {"type": "api_exec_done", "report_id": report.id, **summary}, client_id=ws_cid,
+            )
+
+            # 执行完成通知
+            try:
+                from tools.config import settings
+                if settings.ALERT_WEBHOOK_URL:
+                    from tools.alerter import fire_alert
+                    passed = summary["passed"]
+                    total = summary["total"]
+                    pass_rate = summary["pass_rate"]
+                    icon = "✅" if summary["failed"] == 0 else "⚠️"
+                    fire_alert(
+                        f"> **项目**：{proj.name}\n\n"
+                        f"> **结果**：通过率 {pass_rate}%（{passed}/{total}）",
+                        title=f"{icon} 接口测试执行完成",
+                        fingerprint=f"api_exec_{report.id}",
+                    )
+            except Exception as _ne:
+                logger.warning(f"[exec] 通知失败: {_ne}")
+        except Exception as e:
+            # 任何异常都必须通知前端结束"执行中"状态，避免页面永久卡住
+            logger.error(f"[exec] 接口测试执行异常: {e}", exc_info=True)
+            try:
+                await ws_manager.broadcast(
+                    {"type": "api_exec_error", "message": f"执行异常: {e}"},
+                    client_id=ws_cid,
+                )
+            except Exception:
+                pass
 
     background_tasks.add_task(_bg)
     return {"message": "执行任务已启动", "project_id": project_id, "ws_client_id": f"api_exec_{project_id}"}

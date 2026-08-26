@@ -1324,14 +1324,20 @@ const handleImportFile = async (file) => {
 
 const handleDataDrivenFile = async (file, caseRow) => {
   if (!currentProject.value) return false
+  executing.value = true
+  execProgress.value = 0
+  execResults.value = []
+  activeTab.value = 'unit'
+  // 先等 WebSocket 握手完成再发执行请求，避免执行结果早于连接建立而丢失
+  const ok = await connectWs(`api_exec_${currentProject.value.id}`)
+  if (!ok) {
+    executing.value = false
+    ElMessage.error('WebSocket 连接失败，无法接收执行进度')
+    return false
+  }
   try {
     const formData = new FormData()
     formData.append('file', file)
-    connectWs(`api_exec_${currentProject.value.id}`)
-    executing.value = true
-    execProgress.value = 0
-    execResults.value = []
-    activeTab.value = 'unit'
     await apiTestApi.dataDrivenExecute(currentProject.value.id, caseRow.id, formData)
     ElMessage.success('数据驱动执行已启动，请查看执行结果')
   } catch (e) {
@@ -1454,6 +1460,11 @@ const handleWsMsg = (data) => {
     execSummary.pass_rate = data.pass_rate || 0
     disconnectWs()
     loadReports()
+  } else if (data.type === 'api_exec_error') {
+    // 后端执行异常兜底：立即结束"执行中"状态，避免页面永久卡住
+    executing.value = false
+    ElMessage.error('执行失败：' + (data.message || '未知错误'))
+    disconnectWs()
   } else if (data.type === 'load_metrics') {
     appendChartPoint(data)
   } else if (data.type === 'load_done') {
@@ -1917,7 +1928,13 @@ const startGenerate = async () => {
   genProgress.value = 0
   genStage.value = '准备生成...'
   const wsGenId = `api_gen_${currentProject.value.id}`
-  connectWs(wsGenId)
+  // 先等 WebSocket 握手完成再发生成请求，避免结果消息早于连接建立而丢失
+  const ok = await connectWs(wsGenId)
+  if (!ok) {
+    generating.value = false
+    ElMessage.error('WebSocket 连接失败，无法接收生成进度')
+    return
+  }
 
   try {
     if (genTab.value === 'code') {
@@ -1943,7 +1960,13 @@ const executeSelected = async () => {
   executing.value = true
   execProgress.value = 0
   execResults.value = []
-  connectWs(`api_exec_${currentProject.value.id}`)
+  // 先等 WebSocket 握手完成再发执行请求，避免执行结果早于连接建立而丢失
+  const ok = await connectWs(`api_exec_${currentProject.value.id}`)
+  if (!ok) {
+    executing.value = false
+    ElMessage.error('WebSocket 连接失败，无法接收执行进度')
+    return
+  }
   try {
     // 若选择了非默认环境，传入 env_base_url 覆盖项目 Base URL
     const envObj = selectedEnv.value
@@ -1991,7 +2014,13 @@ const startLoad = async () => {
   chartData.elapsed = []; chartData.tps = []; chartData.avg_ms = []
   chartData.p95_ms = []; chartData.error_rate = []
   initChart()
-  connectWs(`api_load_${currentProject.value.id}`)
+  // 先等 WebSocket 握手完成再发压测请求，避免结果消息早于连接建立而丢失
+  const ok = await connectWs(`api_load_${currentProject.value.id}`)
+  if (!ok) {
+    loadRunning.value = false
+    ElMessage.error('WebSocket 连接失败，无法接收压测进度')
+    return
+  }
   try {
     await apiTestApi.startLoad(currentProject.value.id, { ...loadConfig, case_ids: ids })
   } catch (e) {

@@ -397,10 +397,8 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
             project_name   = proj.get("name", "")
             step_scripts   = scripts_by_project.get(step["case_project_id"], global_scripts)
             effective_proxy = plan_proxy_url or proj.get("proxy_url", "")
-            if effective_proxy and "://" not in effective_proxy:
-                effective_proxy = "http://" + effective_proxy
-            _proxy_kwargs = {"proxies": {"all://": effective_proxy}} if effective_proxy else {}
-            from skills.api_executor import parse_hosts_map, make_transport
+            from skills.api_executor import parse_hosts_map, make_transport, build_proxy_kwargs
+            _proxy_kwargs = build_proxy_kwargs(effective_proxy)
             _hosts_map = {**parse_hosts_map(proj.get("hosts_map") or ""), **parse_hosts_map(plan_hosts_map_text)}
             _transport = make_transport(_hosts_map, verify=False)
             await ws_manager.broadcast_all({"type": "plan_step_start", "plan_id": plan_id,
