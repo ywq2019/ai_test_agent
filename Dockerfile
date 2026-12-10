@@ -51,12 +51,21 @@ RUN mkdir -p \
         /data/ai_cases
 
 # ── 非 root 用户运行（安全最佳实践）──────────────────────────────────────────
-# 同时将官方镜像内置的 Playwright 浏览器目录授权给 appuser
-RUN useradd -m -u 1000 appuser \
-    && chown -R appuser:appuser /app /data \
-    && if [ -d /ms-playwright ]; then chown -R appuser:appuser /ms-playwright; fi
+# 官方 Playwright 镜像已内置 UID 1000 的非 root 用户（pwuser），
+# 再 useradd -u 1000 会报 "UID 1000 is not unique" 直接构建失败，
+# 故复用已有 UID 1000 用户；仅在镜像无该 UID 时才新建。
+# 同时将官方镜像内置的 Playwright 浏览器目录授权给运行用户
+RUN set -eux; \
+    if getent passwd 1000 >/dev/null; then \
+        APP_USER="$(getent passwd 1000 | cut -d: -f1)"; \
+    else \
+        useradd -m -u 1000 appuser; \
+        APP_USER=appuser; \
+    fi; \
+    chown -R "$APP_USER" /app /data; \
+    if [ -d /ms-playwright ]; then chown -R "$APP_USER" /ms-playwright; fi
 
-USER appuser
+USER 1000
 
 EXPOSE 4000
 
