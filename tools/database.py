@@ -34,171 +34,6 @@ async_session_maker = async_sessionmaker(
 Base = declarative_base()
 
 
-class TestTask(Base):
-    __tablename__ = "test_tasks"
-
-    id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(255), nullable=False)
-    url = Column(String(1024), nullable=False)
-    document_path = Column(String(512), nullable=True)
-    status = Column(String(50), default="pending")
-    browser = Column(String(50), default="chromium")
-    environment = Column(String(50), default="test")
-    page_elements = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    created_by = Column(String(100), nullable=True, index=True)
-    project_id = Column(Integer, nullable=True, index=True)   # 所属工作空间，NULL=默认空间
-
-    # ── 需求文档快照（用于文档变更后的 Diff 分析） ─────────────────────────
-    doc_snapshot = Column(Text, nullable=True)
-    doc_hash = Column(String(64), nullable=True)
-
-    # ── AI 场景规划持久化 ─────────────────────────────────────────────────────
-    # plan_scenes 接口生成的场景列表，格式: [{id, name, priority, description, steps_desc, expected, recorded}, ...]
-    scene_plan = Column(JSON, nullable=True)
-
-    # ── 前置登录态（方案三：storage_state 快照）────────────────────────────────
-    # 指向同任务下某条「登录用例」的 id，执行前自动跑该用例并保存 storage_state
-    setup_case_id = Column(Integer, nullable=True)
-    # 快照文件路径（由执行引擎自动管理，前端只读）
-    storage_state_path = Column(String(512), nullable=True)
-    # 快照有效期（分钟），超时自动重跑 setup 用例；0 表示每次都重新跑
-    storage_ttl_minutes = Column(Integer, default=60, nullable=False)
-
-
-class TestCase(Base):
-    __tablename__ = "test_cases"
-
-    id = Column(Integer, primary_key=True, index=True)
-    task_id = Column(Integer, nullable=False, index=True)
-    name = Column(String(255), nullable=False)
-    module = Column(String(100))
-    priority = Column(String(10), default="P1")
-    preconditions = Column(Text)
-    steps = Column(Text)
-    expected_results = Column(Text)
-    element_selector = Column(String(512), nullable=True, default="")
-    enabled = Column(Boolean, default=True)
-    deprecated = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-    # ── 乐观锁版本号，每次更新 +1 ──
-    version = Column(Integer, default=1, nullable=False)
-
-    # ── 方案C：结构化执行字段 ─────────────────────────────────────────────────
-    # 录制/AI生成的结构化步骤列表，格式见 tools/action_schema.py ActionStep
-    steps_json = Column(JSON, nullable=True)
-    # 浏览器矩阵执行结果快照：{chromium: {status, duration}, firefox: {...}, ...}
-    browser_matrix = Column(JSON, nullable=True)
-
-    # ── 用例来源 ──────────────────────────────────────────────────────────────
-    # recorded=录制产生  ai_generated=AI生成  manual=手动创建
-    source = Column(String(20), nullable=True, default="manual")
-
-    # ── 前置步骤（方案一：case 级 setup_steps）────────────────────────────────
-    # 在 steps_json 执行前先跑这些步骤（如导航到特定页面、展开弹窗等），
-    # 与 steps_json 共用同一个 Page，不产生独立用例依赖
-    setup_steps = Column(JSON, nullable=True)
-    # 是否在执行前加载 task 级 storage_state 快照（默认 False，需手动开启）
-    # 设为 True 时执行前加载登录态快照；False 则以干净状态运行（如登录用例本身）
-    use_storage = Column(Boolean, default=False, nullable=False)
-
-    # ── 权限与隔离 ──
-    created_by = Column(String(100), nullable=True, index=True)
-    project_id = Column(Integer, nullable=True, index=True)
-
-    # 执行时常同时过滤 task_id + deprecated，加复合索引提速
-    __table_args__ = (
-        Index("ix_test_cases_task_deprecated", "task_id", "deprecated"),
-    )
-
-
-class TestResult(Base):
-    __tablename__ = "test_results"
-
-    id = Column(Integer, primary_key=True, index=True)
-    task_id = Column(Integer, nullable=False, index=True)
-    case_id = Column(Integer, nullable=False, index=True)
-    status = Column(String(50), default="pending")
-    executor = Column(String(100))
-    start_time = Column(DateTime)
-    end_time = Column(DateTime)
-    duration = Column(Float, default=0)
-    error_message = Column(Text, nullable=True)
-    screenshot_path = Column(String(512), nullable=True)
-    logs = Column(JSON, nullable=True, default=None)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-    # 报告聚合时常联合查询 (task_id, case_id)
-    __table_args__ = (
-        Index("ix_test_results_task_case", "task_id", "case_id"),
-    )
-
-
-class TestReport(Base):
-    __tablename__ = "test_reports"
-
-    id = Column(Integer, primary_key=True, index=True)
-    task_id = Column(Integer, nullable=False, index=True)
-    name = Column(String(255), nullable=False)
-    summary = Column(JSON)
-    details = Column(JSON)
-    pass_rate = Column(Float, default=0)
-    total_cases = Column(Integer, default=0)
-    passed = Column(Integer, default=0)
-    failed = Column(Integer, default=0)
-    skipped = Column(Integer, default=0)
-    report_path = Column(String(512), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    finished_at = Column(DateTime, nullable=True, comment="执行完成时间")
-    created_by = Column(String(100), nullable=True, index=True)
-    project_id = Column(Integer, nullable=True, index=True)
-
-    # ── 方案C：多浏览器报告字段 ───────────────────────────────────────────────
-    browser     = Column(String(50), default="chromium")     # 本报告对应的浏览器
-    script_path = Column(String(512), nullable=True)          # 导出的 pytest 脚本路径
-
-
-class TaskEnvVar(Base):
-    """WebUI 任务级环境变量，供结构化步骤中 {{key}} 变量替换使用。
-    按 task_id 隔离，is_secret=True 的变量前端显示 ***，不回显明文。
-    """
-    __tablename__ = "task_env_vars"
-
-    id        = Column(Integer, primary_key=True, index=True)
-    task_id   = Column(Integer, nullable=False)
-    key       = Column(String(100), nullable=False)
-    value     = Column(Text, nullable=False, default="")
-    is_secret = Column(Boolean, default=False)   # 密码/token 等敏感值
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-    __table_args__ = (
-        Index("ix_task_env_vars_task", "task_id"),
-        UniqueConstraint("task_id", "key", name="uq_task_env_var"),
-    )
-
-
-class ElementAlias(Base):
-    """WebUI 元素别名库：将语义名称映射到候选 selector 列表。
-    步骤里用 @别名名称 引用，执行时展开为 selectors[] 多候选回退。
-    """
-    __tablename__ = "element_aliases"
-
-    id          = Column(Integer, primary_key=True, index=True)
-    task_id     = Column(Integer, nullable=False)
-    name        = Column(String(100), nullable=False)           # 别名，如"登录按钮"
-    selectors   = Column(JSON, nullable=False, default=list)    # 候选 selector 列表（按优先级）
-    description = Column(String(255), nullable=True, default="")
-    created_by  = Column(String(100), nullable=True)
-    created_at  = Column(DateTime, default=datetime.utcnow)
-
-    __table_args__ = (
-        Index("ix_element_aliases_task", "task_id"),
-        UniqueConstraint("task_id", "name", name="uq_element_alias"),
-    )
-
-
 class AICaseFile(Base):
     __tablename__ = "ai_case_files"
 
@@ -313,7 +148,7 @@ class ApiCase(Base):
     path = Column(String(1024), nullable=False, default="/")
     headers = Column(JSON, nullable=True)
     params = Column(JSON, nullable=True)
-    body_type = Column(String(20), default="json")   # json / form / raw / none
+    body_type = Column(String(20), default="json")   # json / form / multipart / raw / none
     body = Column(JSON, nullable=True)
     body_raw = Column(Text, nullable=True)           # raw 文本体
     assertions = Column(JSON, nullable=True)
@@ -322,6 +157,65 @@ class ApiCase(Base):
     enabled = Column(Boolean, default=True)
     description = Column(Text, nullable=True, default='')
     timeout_ms = Column(Integer, nullable=True)  # 用例级超时（毫秒），None=使用项目默认30s
+    dataset_id = Column(Integer, nullable=True, index=True)  # 默认数据集，让定时任务不用传文件也能跑数据驱动
+    # 用例级前置：[{project_id, case_id, label}]，形态与 ApiProject.setup_cases 一致，
+    # 只是作用域从整个批次收窄到这一条用例（状态依赖接口用得上：先点赞才能取消点赞）
+    setup_cases = Column(JSON, nullable=True)
+    # 轮询等待配置（异步任务"创建→查询结果"场景）：
+    # {path, expect, mode(equals/contains/exists/not_empty), interval_ms, max_wait_ms}
+    # 执行时首发请求后若条件未满足，按 interval 重发同一请求直到满足或超时
+    poll_config = Column(JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ApiAttachment(Base):
+    """接口测试的“文件参数”库：上传一次，多个用例按 id 引用。
+
+    只存元信息，字节落在 uploads/attachments/ 下。把二进制存进数据库会让报告、
+    备份和 JSON 序列化都跟着膨胀，而且执行时还需要再落一次临时文件。
+    """
+    __tablename__ = "api_attachments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), nullable=False)              # 展示名，默认取文件名
+    filename = Column(String(512), nullable=False)          # 原始文件名，multipart 里作为 filename 发给被测系统
+    content_type = Column(String(255), default="application/octet-stream")
+    size = Column(Integer, default=0)
+    storage_path = Column(String(1024), nullable=False, default="")  # 相对 UPLOAD_DIR 的路径
+    checksum = Column(String(64), default="", index=True)   # sha256[:16]，同内容秒传去重
+    project_id = Column(Integer, nullable=True, index=True)  # None = 全局可用
+    workspace_id = Column(Integer, nullable=True, index=True)
+    created_by = Column(String(100), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ApiDataset(Base):
+    """CSV 数据集入库：把“上传文件才能跑”的参数化变成“绑个数据集就能跑”。
+
+    数据驱动原先只接受 multipart 文件，定时任务和 CI/CD webhook 根本拿不到文件，
+    所以参数化用例永远进不了夜间回归。入库后计划步骤可以直接绑数据集，
+    报告也能回溯这次用的是哪一份数据。
+
+    rows 全量存 JSON 但有上限（见 settings.DATASET_*）：超限只存前 N 行，
+    被冷掉的行数记在 source_rows / oversize 里，至少不会谎称“全跑完了”。
+    """
+    __tablename__ = "api_datasets"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), nullable=False)
+    project_id = Column(Integer, nullable=True, index=True)   # None = 不绑项目，各计划均可引用
+    workspace_id = Column(Integer, nullable=True, index=True)
+    columns = Column(JSON, nullable=True)                     # [列名]，对应 {{var:列名}}
+    types = Column(JSON, nullable=True)                       # {列名: int/bool/json/str/null/file}，未标的列保持文本
+    rows = Column(JSON, nullable=True)                        # [{列名: 值}]，可能被裁剪
+    source_file = Column(String(512), default="")             # 原始文件名，便于回溯
+    encoding = Column(String(32), default="")
+    renamed = Column(JSON, nullable=True)                     # {原列名: 规范名}
+    row_count = Column(Integer, default=0)                    # rows 里实际存了的行数
+    source_rows = Column(Integer, default=0)                  # 源 CSV 解析出的有效行数
+    truncated = Column(Boolean, default=False)                # 解析阶段就超过 CSV_MAX_ROWS
+    oversize = Column(Boolean, default=False)                 # 超过落库上限，只存了部分行
+    created_by = Column(String(100), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -393,6 +287,8 @@ class MockRule(Base):
     response_headers = Column(JSON, nullable=True)  # {"Content-Type": "application/json"}
     response_body = Column(Text, nullable=True)    # 响应体，支持 {{var}} 模板
     match_params = Column(JSON, nullable=True)     # {key: value} 请求参数匹配条件，空=匹配所有
+    source = Column(String(20), default="manual")  # 规则来源：manual / ai / from_case
+    ai_prompt = Column(Text, nullable=True)         # 生成该规则的输入文本，便于重新生成
     delay_ms = Column(Integer, default=0)          # 模拟延迟（毫秒）
     enabled = Column(Boolean, default=True)
     description = Column(Text, nullable=True, default="")
@@ -416,6 +312,12 @@ class TestPlan(Base):
     webhook_token = Column(String(128), nullable=True, index=True)
     cron_expr = Column(String(100), nullable=True)     # Cron 表达式，如 "0 9 * * 1-5"
     cron_enabled = Column(Boolean, default=False)      # 是否启用定时执行
+    # ── IM 群机器人通知（飞书/钉钉/企微）────────────────────────────────
+    # 计划级配置优先；留空则回退全局 ALERT_WEBHOOK_* ，便于“不同计划发不同群”
+    notify_enabled = Column(Boolean, default=True)              # 是否推送执行结果
+    notify_webhook_url = Column(String(512), nullable=True, default="")
+    notify_webhook_type = Column(String(20), nullable=True, default="")  # feishu/dingtalk/wecom
+    notify_events = Column(String(64), nullable=True, default="")        # 逗号分隔 start/success/failed/aborted，留空=后三者
     workspace_id = Column(Integer, nullable=True, index=True)  # 所属工作空间
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -431,6 +333,7 @@ class TestPlanStep(Base):
     case_project_id = Column(Integer, nullable=True)           # 冗余，方便展示
     sort_order = Column(Integer, default=0)
     enabled = Column(Boolean, default=True)
+    dataset_id = Column(Integer, nullable=True, index=True)  # 绑数据集：本步骤按行重复执行 N 次
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -502,8 +405,8 @@ class DocumentChunk(Base):
     __tablename__ = "document_chunks"
 
     id           = Column(Integer, primary_key=True, index=True)
-    source_id    = Column(Integer, nullable=False, index=True)   # AICaseFile.id 或 TestTask.id
-    source_type  = Column(String(20), nullable=False, index=True) # "ai_case" | "ui_case"
+    source_id    = Column(Integer, nullable=False, index=True)   # AICaseFile.id
+    source_type  = Column(String(20), nullable=False, index=True) # "ai_case"（历史 "ui_case" 数据已随 WebUI 模块清理）
     chunk_index  = Column(Integer, nullable=False)
     content      = Column(Text, nullable=False)                  # 原始文本段落
     # pgvector 列：PostgreSQL 时存 1536 维向量，SQLite 时列不存在（create_all 跳过）
@@ -525,6 +428,28 @@ async def init_database():
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+    # ── 一次性清理：WebUI 自动化模块已移除，删除其遗留数据表 ──────────────────
+    # create_all 只建表不删表；模型删除后这些表不会再被创建，此处显式 DROP
+    # 以清除历史数据。表删掉后下次启动 DROP IF EXISTS 为空操作，安全幂等。
+    _drop_sql = __import__('sqlalchemy').text
+    _drop_tables = [
+        "element_aliases", "task_env_vars", "test_reports",
+        "test_results", "test_cases", "test_tasks",
+    ]
+    for _t in _drop_tables:
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(_drop_sql(f"DROP TABLE IF EXISTS {_t}"))
+        except Exception as _e:
+            __import__('loguru').logger.warning(f"[init_db] DROP TABLE {_t} 跳过: {_e}")
+
+    # WebUI 用例的文档分段已无归属，清掉避免 RAG 检索到孤立内容
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(_drop_sql("DELETE FROM document_chunks WHERE source_type = 'ui_case'"))
+    except Exception:
+        pass  # 表不存在或无该类数据
 
     # 兼容旧库：自动补齐新增列。
     # 每条 ALTER TABLE 必须独立事务：asyncpg 遇到"列已存在"错误会把当前事务标记为
@@ -558,43 +483,22 @@ async def init_database():
         "ALTER TABLE ai_case_files ADD COLUMN requirements_data JSON",
         "ALTER TABLE ai_case_files ADD COLUMN traceability_data JSON",
         "ALTER TABLE ai_case_files ADD COLUMN gen_progress INTEGER DEFAULT 0",
-        # test_tasks 文档快照字段（兼容旧库）
-        "ALTER TABLE test_tasks ADD COLUMN doc_snapshot TEXT",
-        "ALTER TABLE test_tasks ADD COLUMN doc_hash VARCHAR(64)",
-        # test_cases 废弃字段（兼容旧库）
-        "ALTER TABLE test_cases ADD COLUMN deprecated BOOLEAN DEFAULT 0",
-        # test_cases 乐观锁版本号（兼容旧库）
-        "ALTER TABLE test_cases ADD COLUMN version INTEGER DEFAULT 1",
         # 权限隔离：created_by 字段（NULL = 历史数据，对所有用户可见）
-        "ALTER TABLE test_tasks ADD COLUMN created_by VARCHAR(100)",
         "ALTER TABLE ai_case_files ADD COLUMN created_by VARCHAR(100)",
         "ALTER TABLE api_projects ADD COLUMN created_by VARCHAR(100)",
         "ALTER TABLE test_plans ADD COLUMN created_by VARCHAR(100)",
         # CI/CD webhook token
         "ALTER TABLE test_plans ADD COLUMN webhook_token VARCHAR(128)",
-        # 报告隔离
-        "ALTER TABLE test_reports ADD COLUMN created_by VARCHAR(100)",
         # 接口测试报告 / 测试计划报告执行者字段
         "ALTER TABLE api_test_reports ADD COLUMN created_by VARCHAR(100)",
         "ALTER TABLE test_plan_reports ADD COLUMN created_by VARCHAR(100)",
         # 工作空间 project_id（各业务表）
-        "ALTER TABLE test_tasks    ADD COLUMN project_id INTEGER",
-        "ALTER TABLE test_reports  ADD COLUMN project_id INTEGER",
         "ALTER TABLE ai_case_files ADD COLUMN project_id INTEGER",
         "ALTER TABLE api_projects  ADD COLUMN workspace_id INTEGER",
         "ALTER TABLE test_plans    ADD COLUMN workspace_id INTEGER",
         "ALTER TABLE global_variables ADD COLUMN workspace_id INTEGER",
-        # test_cases 权限与隔离
-        "ALTER TABLE test_cases   ADD COLUMN created_by VARCHAR(100)",
-        "ALTER TABLE test_cases   ADD COLUMN project_id INTEGER",
         # 渗透测试：executed_by 记录最近一次触发扫描的用户（兼容旧库）
         "ALTER TABLE pentest_tasks ADD COLUMN executed_by VARCHAR(100)",
-        # 方案C WebUI：结构化步骤和多浏览器报告字段（兼容旧库）
-        "ALTER TABLE test_cases   ADD COLUMN steps_json JSON",
-        "ALTER TABLE test_cases   ADD COLUMN browser_matrix JSON",
-        "ALTER TABLE test_reports ADD COLUMN browser VARCHAR(50) DEFAULT 'chromium'",
-        "ALTER TABLE test_reports ADD COLUMN script_path VARCHAR(512)",
-        "ALTER TABLE test_reports ADD COLUMN finished_at DATETIME",
         # 多环境支持
         "ALTER TABLE api_projects ADD COLUMN environments JSON",
         # global_headers（已在模型定义，兼容旧库）
@@ -606,21 +510,26 @@ async def init_database():
         "ALTER TABLE api_cases ADD COLUMN timeout_ms INTEGER",
         # Mock 规则请求参数匹配
         "ALTER TABLE mock_rules ADD COLUMN match_params JSON",
-        # 用例来源标记
-        "ALTER TABLE test_cases ADD COLUMN source VARCHAR(20) DEFAULT 'manual'",
-        # 任务级 AI 场景规划结果持久化
-        "ALTER TABLE test_tasks ADD COLUMN scene_plan JSON",
-        # 前置登录态 — storage_state 快照（方案三）
-        "ALTER TABLE test_tasks ADD COLUMN setup_case_id INTEGER",
-        "ALTER TABLE test_tasks ADD COLUMN storage_state_path VARCHAR(512)",
-        "ALTER TABLE test_tasks ADD COLUMN storage_ttl_minutes INTEGER DEFAULT 60",
-        # 用例级前置步骤 — setup_steps（方案一）
-        "ALTER TABLE test_cases ADD COLUMN setup_steps JSON",
-        "ALTER TABLE test_cases ADD COLUMN use_storage BOOLEAN DEFAULT 1",
+        # Mock 规则来源溯源与 AI 生成输入（兼容旧库）
+        "ALTER TABLE mock_rules ADD COLUMN source VARCHAR(20) DEFAULT 'manual'",
+        "ALTER TABLE mock_rules ADD COLUMN ai_prompt TEXT",
         # 渗透测试：越权第二账号认证头 + 漏洞置信度分级
         "ALTER TABLE pentest_tasks ADD COLUMN second_headers JSON",
         "ALTER TABLE pentest_findings ADD COLUMN confidence VARCHAR(20) DEFAULT 'suspected'",
-        # 元素别名库（create_all 自动建表，无需 ALTER）
+        # 测试计划：IM 群机器人通知配置（兼容旧库）
+        "ALTER TABLE test_plans ADD COLUMN notify_enabled BOOLEAN DEFAULT 1",
+        "ALTER TABLE test_plans ADD COLUMN notify_webhook_url VARCHAR(512) DEFAULT ''",
+        "ALTER TABLE test_plans ADD COLUMN notify_webhook_type VARCHAR(20) DEFAULT ''",
+        "ALTER TABLE test_plans ADD COLUMN notify_events VARCHAR(64) DEFAULT ''",
+        # 数据集入库：用例 / 计划步骤绑数据集（兼容旧库）
+        "ALTER TABLE api_cases ADD COLUMN dataset_id INTEGER",
+        "ALTER TABLE test_plan_steps ADD COLUMN dataset_id INTEGER",
+        # 数据集列类型后缀（uid:int / code:str / doc:file）
+        "ALTER TABLE api_datasets ADD COLUMN types JSON",
+        # 用例级前置用例（状态依赖接口需要先跑一步造数据）
+        "ALTER TABLE api_cases ADD COLUMN setup_cases JSON",
+        # 轮询等待配置（异步任务"创建→查询结果"接口对，需等到 done 再取结果）
+        "ALTER TABLE api_cases ADD COLUMN poll_config JSON",
     ]:
         try:
             async with engine.begin() as conn:
@@ -629,7 +538,7 @@ async def init_database():
             pass  # 列已存在则忽略
 
     # 数据迁移：将 created_by = NULL 的历史数据归属到 admin
-    for table in ["test_tasks", "test_cases", "ai_case_files", "api_projects", "test_plans", "test_reports"]:
+    for table in ["ai_case_files", "api_projects", "test_plans"]:
         try:
             async with engine.begin() as conn:
                 result = await conn.execute(
@@ -665,10 +574,7 @@ async def init_database():
 
         # 2. 旧数据（project_id / workspace_id = NULL）归入默认空间
         for table, col in [
-            ("test_tasks",    "project_id"),
-            ("test_cases",    "project_id"),
             ("ai_case_files", "project_id"),
-            ("test_reports",  "project_id"),
             ("api_projects",  "workspace_id"),
             ("test_plans",    "workspace_id"),
         ]:
@@ -699,20 +605,6 @@ async def init_database():
 
     except Exception as e:
         _log.warning(f"[init_db] 默认工作空间初始化异常（可忽略）: {e}")
-
-    # ── 性能索引 ────────────────────────────────────────────────────────────
-    _indexes_sql = [
-        "CREATE INDEX IF NOT EXISTS ix_test_results_task_start ON test_results (task_id, start_time)",
-        "CREATE INDEX IF NOT EXISTS ix_test_reports_task_created ON test_reports (task_id, created_at)",
-        "CREATE INDEX IF NOT EXISTS ix_test_cases_task_module ON test_cases (task_id, module)",
-        "CREATE INDEX IF NOT EXISTS ix_test_results_task_created ON test_results (task_id, created_at)",
-    ]
-    for _index_sql in _indexes_sql:
-        try:
-            async with engine.begin() as conn:
-                await conn.execute(text(_index_sql))
-        except Exception:
-            pass
 
 
 async def get_db():

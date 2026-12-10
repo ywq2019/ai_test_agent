@@ -4,7 +4,10 @@
   - /global-vars/*
   - /test-plans/*
 """
-from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks, UploadFile, File
+import asyncio
+import time
+
+from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List, Optional
@@ -13,6 +16,7 @@ from loguru import logger
 from tools.database import (
     get_db, ApiProject, ApiCase, ApiLoadConfig, ApiTestReport,
     CustomScript, GlobalVariable, TestPlan, TestPlanStep, TestPlanReport, User,
+    ApiAttachment, ApiDataset,
 )
 from api.auth import get_current_user, owner_filter, check_owner, workspace_filter, check_workspace_member, check_access
 from api.websocket_manager import ws_manager
@@ -214,15 +218,22 @@ def _md_to_html(text: str) -> str:
     close_ul()
     return '\n'.join(out)
 
-def _proj_dict(p: ApiProject) -> dict:
-    # 清洗旧数据中 label 含 "undefined" 的前置用例条目，避免前端显示乱码
-    raw_setup = p.setup_cases or []
-    clean_setup = [
-        sc for sc in raw_setup
+def _clean_setup_list(raw) -> list:
+    """前置用例引用清洗：剔掉没有 case_id 的脏数据，以及 label 残留 "undefined" 的旧条目。
+
+    项目级与用例级前置共用一套形态，前端会按实时数据重建 label。
+    """
+    return [
+        sc for sc in (raw or [])
         if isinstance(sc, dict)
         and sc.get("case_id") is not None
         and "undefined" not in str(sc.get("label", ""))
     ]
+
+
+def _proj_dict(p: ApiProject) -> dict:
+    # 清洗旧数据中 label 含 "undefined" 的前置用例条目，避免前端显示乱码
+    clean_setup = _clean_setup_list(p.setup_cases)
     return {
         "id": p.id, "name": p.name, "base_url": p.base_url,
         "description": p.description, "auth_type": p.auth_type,
@@ -243,6 +254,9 @@ def _case_dict(c: ApiCase) -> dict:
         "assertions": c.assertions, "var_extracts": c.var_extracts or [],
         "priority": c.priority, "enabled": c.enabled, "description": c.description or "",
         "timeout_ms": c.timeout_ms,  # None=使用执行引擎默认值(30s)
+        "dataset_id": c.dataset_id,  # 默认数据集，不传文件也能跑数据驱动
+        "setup_cases": _clean_setup_list(c.setup_cases),  # 用例级前置，执行本条前先跑这些
+        "poll_config": c.poll_config,  # 轮询等待配置（异步任务查询结果接口用）
         "created_at": c.created_at.isoformat() if c.created_at else "",
     }
 
@@ -274,6 +288,11 @@ def _plan_dict(p: TestPlan, steps: list = None) -> dict:
         "webhook_token": p.webhook_token or "",   # 供前端展示触发 URL
         "cron_expr": p.cron_expr or "",
         "cron_enabled": bool(p.cron_enabled),
+        # IM 通知配置（webhook 地址含密钥，仅计划成员可通过本接口拿到，前端默认打码展示）
+        "notify_enabled": bool(p.notify_enabled) if p.notify_enabled is not None else True,
+        "notify_webhook_url": p.notify_webhook_url or "",
+        "notify_webhook_type": p.notify_webhook_type or "",
+        "notify_events": p.notify_events or "",
         "steps": steps or [],
         "created_at": p.created_at.isoformat() if p.created_at else "",
         "updated_at": p.updated_at.isoformat() if p.updated_at else "",
@@ -286,6 +305,7 @@ def _step_dict(s: TestPlanStep, case_name: str = "", module: str = "", project_n
         "case_project_id": s.case_project_id, "case_name": case_name,
         "module": module, "project_name": project_name,
         "sort_order": s.sort_order, "enabled": s.enabled,
+        "dataset_id": s.dataset_id,   # 绑了数据集的步骤执行时按行重复跑
         "created_at": s.created_at.isoformat() if s.created_at else "",
     }
 
@@ -511,6 +531,9 @@ async def create_api_case(data: dict, db: AsyncSession = Depends(get_db),
         var_extracts=data.get("var_extracts"), priority=data.get("priority", "P1"),
         enabled=data.get("enabled", True), body_type=data.get("body_type", "json"),
         body_raw=data.get("body_raw"), description=data.get("description", ""),
+        dataset_id=data.get("dataset_id"),
+        setup_cases=_clean_setup_list(data.get("setup_cases")),
+        poll_config=data.get("poll_config"),
     )
     db.add(case)
     await db.commit()
@@ -532,7 +555,14 @@ async def update_api_case(case_id: int, data: dict, db: AsyncSession = Depends(g
     await check_access(db, proj, current_user, "接口项目")
     for field in ("name", "module", "method", "path", "headers", "params", "body", "body_type",
                   "body_raw", "assertions", "var_extracts", "priority", "enabled", "description",
-                  "timeout_ms"):
+                  "timeout_ms", "dataset_id", "setup_cases", "poll_config"):
+        if field == "setup_cases" and field in data:
+            # 自己不能是自己的前置：真跑起来就是无条件多打一次同一个接口，
+            # 而且看起来像“前置失败”很难查，这里直接静剔掉自己的引用
+            setattr(case, field, [
+                sc for sc in _clean_setup_list(data[field]) if sc.get("case_id") != case_id
+            ])
+            continue
         if field in data:
             setattr(case, field, data[field])
     await db.commit()
@@ -564,6 +594,153 @@ async def delete_api_cases(ids: List[int], db: AsyncSession = Depends(get_db),
 
 # ── AI 生成用例 ───────────────────────────────────────────────────────────────
 
+_API_STAGE_LABELS = {
+    "api_scope": "接口文档 → 接口分组",
+    "api_scene_planning": "接口 → 测试场景规划",
+    "api_case_design": "场景 → 用例与断言设计",
+}
+
+
+@router.get("/api-test/generation-skills")
+async def get_api_generation_skills():
+    """返回作用于接口用例生成的技能及其生效状态。
+
+    接口自动化的三个 AI 生成入口（文档/curl/URL 生成、代码分析生成、需求 vs 代码差异补用例）
+    共用同一套技能方法论，因此这里给出的是整条接口生成链路的生效清单。
+    """
+    from skills.case_skill_bridge import (
+        APPLIES_TO_API, API_STAGES, applied_summary, list_generation_skills,
+    )
+    return {
+        "skills": list_generation_skills(APPLIES_TO_API),
+        "applied": applied_summary(API_STAGES),
+        "stages": [{"key": s, "label": _API_STAGE_LABELS.get(s, s)} for s in API_STAGES],
+    }
+
+
+@router.put("/api-test/generation-skills/{skill_name}")
+async def set_api_generation_skill_enabled(
+    skill_name: str, data: dict, current_user: User = Depends(get_current_user),
+):
+    """启用/禁用某个接口用例生成技能：写回 skills/<技能>/metadata.yaml，服务端全局生效。
+
+    只接受声明了 applies_to=api_case_generation 的技能，其余返回 404。
+    """
+    from skills.case_skill_bridge import (
+        APPLIES_TO_API, API_STAGES, applied_summary, list_generation_skills,
+        set_skill_enabled,
+    )
+    enabled = bool((data or {}).get("enabled", True))
+    try:
+        item = set_skill_enabled(skill_name, enabled, APPLIES_TO_API)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"写入接口生成技能启用状态失败 {skill_name}: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=500, detail="启用状态写入失败，请稍后重试")
+    logger.info(
+        f"用户 {current_user.username} 将接口生成技能「{item.get('name')}」设为"
+        f"{'启用' if enabled else '禁用'}"
+    )
+    return {
+        "message": f"技能「{item.get('name')}」已{'启用' if enabled else '禁用'}",
+        "skill": item,
+        "skills": list_generation_skills(APPLIES_TO_API),
+        "applied": applied_summary(API_STAGES),
+    }
+
+
+# ── 接口用例生成任务状态 ────────────────────────────────────────────
+# 生成跑在 BackgroundTasks 里：客户端断开（切菜单、关页面）不会取消它，
+# 但 ws_manager.broadcast 对没连接的目标是直接丢消息的，进度与结果就看不见了。
+# 所以留一份可查的状态，回到页面能接着看。
+# 只用进程内字典：进程一停任务本身也没了，落库反而会留下骗人的 running。
+_gen_tasks: dict[int, dict] = {}
+_GEN_DONE_KEEP_SECS = 600     # 结束后保留 10 分钟，给回到页面的人补看结果
+_GEN_STALE_SECS = 30 * 60     # running 但半小时没任何进度 → 视为已死，不能把项目锁住
+
+
+def _gen_task_start(project_id: int, source: str):
+    _gen_tasks[project_id] = {
+        "status": "running", "source": source, "percent": 0, "stage": "任务已排队",
+        "count": None, "error": "",
+        "started_at": time.time(), "updated_at": time.time(), "finished_at": None,
+    }
+
+
+def _gen_task_update(project_id: int, **kw):
+    task = _gen_tasks.get(project_id)
+    if not task:
+        return
+    task.update(kw)
+    task["updated_at"] = time.time()
+
+
+def _gen_task_finish(project_id: int, status: str, *, count=None, error: str = ""):
+    _gen_task_update(
+        project_id, status=status, count=count, error=(error or "")[:300],
+        percent=100 if status == "done" else _gen_tasks.get(project_id, {}).get("percent", 0),
+        finished_at=time.time(),
+    )
+
+
+def _gen_task_view(project_id: int) -> Optional[dict]:
+    """对外快照：顺手清掉过期的已结束任务，不另外起定时清理。"""
+    task = _gen_tasks.get(project_id)
+    if not task:
+        return None
+    now = time.time()
+
+    if task["status"] == "running":
+        # 卡死兜底：单次 LLM 调用最长 120s，半小时没一次进度回调就是死了。
+        # 不兜住的话，一个已经不存在的任务会把这个项目永久锁在 running 拒新提交。
+        if now - task.get("updated_at", task["started_at"]) > _GEN_STALE_SECS:
+            task.update(status="failed", error="任务超时未响应，可能已随进程中断", finished_at=now)
+        else:
+            return dict(task)
+
+    if task.get("finished_at") and now - task["finished_at"] > _GEN_DONE_KEEP_SECS:
+        _gen_tasks.pop(project_id, None)
+        return None
+    return dict(task)
+
+
+def _gen_task_public(project_id: int) -> dict:
+    """/gen-status 的响应体：无任务回 idle，有任务则把时间戳换成已耗时。"""
+    task = _gen_task_view(project_id)
+    if not task:
+        return {"status": "idle"}
+    started = task.pop("started_at", None)
+    ended = task.pop("finished_at", None)
+    task.pop("updated_at", None)
+    task["elapsed_ms"] = int(((ended or time.time()) - started) * 1000) if started else 0
+    return task
+
+
+def _guard_no_running_gen(project_id: int):
+    """同项目并发生成拦下：两批同时跑会落出一堆重复用例，比报错更难收拾。"""
+    running = _gen_task_view(project_id)
+    if running and running["status"] == "running":
+        raise HTTPException(
+            status_code=409,
+            detail="该项目已有生成任务在进行中，切到其他菜单不会中断；重复提交会生成一批重复用例",
+        )
+
+
+@router.get("/api-test/projects/{project_id}/gen-status")
+async def get_api_gen_status(
+    project_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    """生成任务状态：页面卸载会把 WS 关掉、进度全丢，回来靠这个接口接回现场。"""
+    result = await db.execute(select(ApiProject).where(ApiProject.id == project_id))
+    proj = result.scalar_one_or_none()
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    await check_access(db, proj, current_user, "接口项目")
+
+    return _gen_task_public(project_id)
+
+
 @router.post("/api-test/projects/{project_id}/cases/generate")
 async def generate_api_cases(
     project_id: int, data: dict, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db),
@@ -580,18 +757,23 @@ async def generate_api_cases(
     curl_text    = data.get("curl_text", "")
     proj_dict    = _proj_dict(proj)
 
-    async def _bg():
-        from skills.api_case_generator import api_case_generator
-        from tools.database import async_session_maker
+    _guard_no_running_gen(project_id)
+    _gen_task_start(project_id, "doc")
 
+    async def _bg():
         ws_cid = f"api_gen_{project_id}"
 
         async def progress_cb(pct, stage):
+            _gen_task_update(project_id, percent=pct, stage=stage)
             await ws_manager.broadcast(
                 {"type": "api_gen_progress", "percent": pct, "stage": stage}, client_id=ws_cid,
             )
 
         try:
+            # 导入放在 try 里：放外面一旦失败，状态就永远停在 running 把项目锁死
+            from skills.api_case_generator import api_case_generator
+            from tools.database import async_session_maker
+
             cases = await api_case_generator.generate_cases(
                 base_url=proj.base_url, swagger_text=swagger_text,
                 description=description, curl_text=curl_text, progress_cb=progress_cb,
@@ -609,6 +791,10 @@ async def generate_api_cases(
                         priority=c.get("priority", "P1"), description=c.get("description", ""), enabled=True,
                     ))
                 await s.commit()
+            _gen_task_finish(
+                project_id, "done", count=len(cases),
+                error="" if cases else "所有用例生成失败，请检查大模型配置（AI_API_KEY/AI_API_URL）是否正确，或尝试更换模型",
+            )
             await ws_manager.broadcast({"type": "api_gen_done", "count": len(cases),
                                         "error": "所有用例生成失败，请检查大模型配置（AI_API_KEY/AI_API_URL）是否正确，或尝试更换模型" if len(cases) == 0 else None},
                                        client_id=ws_cid)
@@ -620,6 +806,7 @@ async def generate_api_cases(
             )
         except Exception as e:
             logger.error(f"API case generation failed: {e}", exc_info=True)
+            _gen_task_finish(project_id, "failed", error=f"{type(e).__name__}: {e}")
             await ws_manager.broadcast({"type": "api_gen_error", "message": "接口用例生成失败，请稍后重试"}, client_id=ws_cid)
 
     background_tasks.add_task(_bg)
@@ -701,18 +888,23 @@ async def generate_cases_from_code(
     if not code:
         raise HTTPException(status_code=400, detail="请提供接口代码")
 
-    async def _bg():
-        from skills.api_case_generator import api_code_analyzer
-        from tools.database import async_session_maker
+    _guard_no_running_gen(project_id)
+    _gen_task_start(project_id, "code")
 
+    async def _bg():
         ws_cid = f"api_gen_{project_id}"
 
         async def progress_cb(pct, stage):
+            _gen_task_update(project_id, percent=pct, stage=stage)
             await ws_manager.broadcast(
                 {"type": "api_gen_progress", "percent": pct, "stage": stage}, client_id=ws_cid,
             )
 
         try:
+            # 同上：导入失败不能把状态留在 running
+            from skills.api_case_generator import api_code_analyzer
+            from tools.database import async_session_maker
+
             cases = await api_code_analyzer.generate_from_code(
                 code=code, lang=lang, base_url=proj.base_url or "", progress_cb=progress_cb,
             )
@@ -727,6 +919,10 @@ async def generate_cases_from_code(
                         description=c.get("description", ""), enabled=True,
                     ))
                 await s.commit()
+            _gen_task_finish(
+                project_id, "done", count=len(cases),
+                error="" if cases else "未从代码里分析出可用用例",
+            )
             await ws_manager.broadcast({"type": "api_gen_done", "count": len(cases)}, client_id=ws_cid)
             # 全局铃铛通知
             await ws_manager.broadcast_to_workspace(
@@ -736,6 +932,7 @@ async def generate_cases_from_code(
             )
         except Exception as e:
             logger.error(f"代码用例生成失败: {e}", exc_info=True)
+            _gen_task_finish(project_id, "failed", error=f"{type(e).__name__}: {e}")
             await ws_manager.broadcast({"type": "api_gen_error", "message": "代码用例生成失败，请稍后重试"}, client_id=ws_cid)
 
     background_tasks.add_task(_bg)
@@ -932,15 +1129,27 @@ async def delete_script(script_id: int, db: AsyncSession = Depends(get_db),
 async def execute_data_driven(
     project_id: int,
     case_id: int,
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(None),
+    dataset_id: Optional[int] = Form(None),
+    delay_ms: int = Form(0),
+    keep_spaces: bool = Form(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
     background_tasks: BackgroundTasks = None,
 ):
     """
-    CSV 数据驱动执行：上传 CSV 文件，每行作为一组参数执行同一个用例。
-    首行为变量名，对应用例 params/body 中的 {{var:变量名}} 占位符。
+    CSV 数据驱动执行：每个数据行作为一组参数执行同一个用例。
+    首行为列名，对应用例 path/params/headers/body 中的 {{var:列名}} 占位符。
+
+    数据源三选一（优先级从左到右）：直接上传 CSV / 指定已入库的数据集 /
+    用例自带的默认数据集。绑数据集是为了让定时任务和 CI webhook 也能跑参数化，
+    它们手上没有一个 multipart 文件。
+
+    - delay_ms：行与行之间的间隔（毫秒），打限流严格的接口时用，0=不等待
+    - keep_spaces：保留数据首尾空格（测 " admin" 这类边界值时打开），仅对上传文件生效
     """
+    from skills.dataset_store import describe_for_run, load_dataset
+
     proj_r = await db.execute(select(ApiProject).where(ApiProject.id == project_id))
     proj = proj_r.scalar_one_or_none()
     if not proj:
@@ -952,25 +1161,83 @@ async def execute_data_driven(
     if not case:
         raise HTTPException(status_code=404, detail="用例不存在")
 
-    content_bytes = await file.read()
-    try:
-        content = content_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        content = content_bytes.decode("utf-8-sig", errors="replace")
+    # 前端不选文件时根本不会带 file 部分，靠 filename 判空比读一次流干净
+    has_file = bool(file is not None and (file.filename or "").strip())
+    if has_file and dataset_id:
+        raise HTTPException(status_code=400, detail="上传文件与已存数据集只能选一个")
 
-    from skills.csv_driver import parse_csv_data
-    try:
-        rows = parse_csv_data(content)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"CSV 解析失败: {e}")
+    ds = None
+    rows: list = []
+    dataset_meta: dict = {}
+
+    if has_file:
+        content_bytes = await file.read()
+        if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"CSV 文件超过 {settings.MAX_UPLOAD_SIZE // 1024 // 1024}MB 上限",
+            )
+        # 多编码探测：中文版 Excel 导出的「CSV(逗号分隔)」是 GBK，旧实现按 utf-8 硬解会乱码
+        from skills.csv_driver import decode_csv_bytes, parse_csv_dataset
+        content, encoding = decode_csv_bytes(content_bytes)
+        try:
+            parsed = parse_csv_dataset(content, keep_spaces=bool(keep_spaces),
+                                       max_rows=settings.CSV_MAX_ROWS)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"CSV 解析失败: {e}")
+        rows = parsed["rows"]
+        dataset_meta = {
+            "source": "upload",
+            "source_file": file.filename or "",
+            "columns": parsed["columns"],
+            "types": parsed.get("types", {}),
+            "renamed": parsed["renamed"],
+            "skipped_empty": parsed["skipped_empty"],
+            "truncated": parsed["truncated"],
+            "encoding": encoding,
+        }
+    else:
+        target_id = dataset_id or case.dataset_id
+        if not target_id:
+            raise HTTPException(status_code=400, detail="请上传 CSV 文件，或选择一个已入库的数据集")
+        ds = await load_dataset(db, target_id)
+        if not ds:
+            raise HTTPException(status_code=404, detail=f"数据集 #{target_id} 不存在，可能已被删除")
+        rows, cap_note = describe_for_run(ds)
+        dataset_meta = {
+            "source": "dataset",
+            "dataset_id": ds.id,
+            "dataset_name": ds.name,
+            "source_file": ds.source_file or "",
+            "columns": ds.columns or [],
+            "types": getattr(ds, "types", None) or {},
+            "renamed": ds.renamed or {},
+            "encoding": ds.encoding or "",
+            "row_count": ds.row_count or 0,
+            "source_rows": ds.source_rows or 0,
+            "oversize": bool(ds.oversize),
+            "truncated": bool(ds.truncated),
+        }
+        if cap_note:
+            dataset_meta["cap_note"] = cap_note
 
     if not rows:
-        raise HTTPException(status_code=400, detail="CSV 文件中没有数据行")
-    if len(rows) > 500:
-        raise HTTPException(status_code=400, detail="CSV 行数超过上限（500行）")
+        raise HTTPException(
+            status_code=400,
+            detail="数据源里没有可用数据行（首行是列名，至少需要一行数据；全空行会被跳过）",
+        )
+
+    delay_ms = max(0, min(int(delay_ms or 0), settings.CSV_MAX_DELAY_MS))
 
     proj_dict = _proj_dict(proj)
     case_dict = _case_dict(case)
+    # 后台任务跑在请求结束后，那时 db session 已关闭，再访问 ORM 属性会懒加载报错，
+    # 所以需要用到的字段全部在请求内取成纯 dict / 标量
+    project_name = proj.name
+    username = current_user.username
+    case_name = case_dict.get("name") or ""
+    total_rows = len(rows)
+    dataset_meta["delay_ms"] = delay_ms
 
     async def _bg():
         from skills.api_executor import api_executor
@@ -986,39 +1253,66 @@ async def execute_data_driven(
                 )
                 custom_scripts = [_script_dict(sc) for sc in (await s.execute(sq)).scalars()]
 
-            # 每行数据注入 var_store，执行一次
+            # 共享 ctx：整个数据集复用一个 HTTP 客户端、前置登录只跑一次。
+            # 旧写法每行调一次 execute_cases，会每行重连 + 重新登录（500 行 = 500 次登录）。
             all_results = []
-            for i, row in enumerate(rows):
-                # 把 CSV 列名作为 var_store 传给执行器
-                case_with_row = {**case_dict}
-                summary = await api_executor.execute_cases(
-                    proj_dict, [case_with_row],
-                    progress_cb=None,
-                    custom_scripts=custom_scripts,
-                    extra_var_store=row,  # CSV 行数据注入
-                )
-                result = summary["results"][0] if summary["results"] else {}
-                result["_csv_row"] = row
-                result["_row_index"] = i + 1
-                all_results.append(result)
+            async with api_executor.shared_context(proj_dict) as ctx:
+                for i, row in enumerate(rows):
+                    if delay_ms and i:
+                        await asyncio.sleep(delay_ms / 1000.0)
+
+                    async def row_cb(p, _i=i):
+                        # 执行器给的是「本次调用内第几条用例」，数据驱动要展示「第几行数据」；
+                        # 前置 / 重试消息保留原 type，前端按类型分别渲染
+                        if p.get("type") in ("setup", "retry"):
+                            payload = dict(p)
+                            payload["row"] = _i + 1
+                        else:
+                            payload = {
+                                "type": "api_exec_progress",
+                                "current": _i + 1,
+                                "total": total_rows,
+                                "progress": int((_i + 1) / total_rows * 100),
+                                "case_name": f"第 {_i + 1}/{total_rows} 行 · {case_name}",
+                                "status": p.get("status"),
+                            }
+                        await ws_manager.broadcast(payload, client_id=ws_cid)
+
+                    summary = await api_executor.execute_cases(
+                        proj_dict, [case_dict],
+                        progress_cb=row_cb,
+                        custom_scripts=custom_scripts,
+                        extra_var_store=row,   # CSV 行数据注入
+                        ctx=ctx,
+                    )
+                    result = summary["results"][0] if summary["results"] else {}
+                    result["_csv_row"] = row
+                    result["row_index"] = i + 1
+                    result["_row_index"] = i + 1   # 保留旧字段，已存报告的前端不报错
+                    all_results.append(result)
 
             passed = sum(1 for r in all_results if r.get("status") == "passed")
+            pass_rate = round(passed / len(all_results) * 100, 1) if all_results else 0
             async with async_session_maker() as s:
                 report = ApiTestReport(
-                    project_id=project_id, project_name=proj.name, report_type="data_driven",
+                    project_id=project_id, project_name=project_name, report_type="data_driven",
                     total=len(all_results), passed=passed, failed=len(all_results) - passed,
-                    summary={"pass_rate": round(passed / len(all_results) * 100, 1), "rows": len(rows)},
+                    summary={"pass_rate": pass_rate, "rows": len(rows), **dataset_meta},
                     details=all_results,
-                    created_by=current_user.username,
+                    created_by=username,
                 )
                 s.add(report)
                 await s.commit()
                 await s.refresh(report)
 
             await ws_manager.broadcast(
-                {"type": "api_exec_done", "total": len(all_results), "passed": passed,
+                {"type": "api_exec_done", "report_type": "data_driven",
+                 "total": len(all_results), "passed": passed,
                  "failed": len(all_results) - passed,
-                 "pass_rate": round(passed / len(all_results) * 100, 1),
+                 "pass_rate": pass_rate,
+                 "columns": dataset_meta["columns"],
+                 "types": dataset_meta.get("types") or {},
+                 "renamed": dataset_meta["renamed"],
                  "results": all_results, "report_id": report.id},
                 client_id=ws_cid,
             )
@@ -1034,7 +1328,437 @@ async def execute_data_driven(
                 pass
 
     background_tasks.add_task(_bg)
-    return {"message": f"数据驱动执行已启动，共 {len(rows)} 行数据", "rows": len(rows), "ws_client_id": f"api_exec_{project_id}"}
+    label = f"数据集「{dataset_meta['dataset_name']}」" if dataset_meta["source"] == "dataset" \
+        else (dataset_meta.get("source_file") or "上传的 CSV")
+    hint = f"数据驱动执行已启动，{label} 共 {total_rows} 行数据"
+    if dataset_meta.get("cap_note"):
+        hint += f"（{dataset_meta['cap_note']}）"
+    elif dataset_meta["truncated"]:
+        hint += f"（超出上限，仅执行前 {total_rows} 行）"
+    if dataset_meta["renamed"]:
+        pairs = "、".join(f"{k}→{v}" for k, v in list(dataset_meta["renamed"].items())[:5])
+        hint += f"；列名已规范化：{pairs}"
+    cast_bad = parsed.get("cast_error_total", 0) if dataset_meta["source"] == "upload" else 0
+    if cast_bad:
+        # 转型失败的格子会照原文本发出去，不提醒的话用户会以为数据已经被转成 int 了
+        hint += f"；{cast_bad} 个单元格按列类型转型失败，已保留原文本"
+        if dataset_meta["source"] == "upload":
+            hint += "（先看一眼 CSV 表头的类型后缀写对了没）"
+    return {
+        "message": hint,
+        "rows": total_rows,
+        "source": dataset_meta["source"],
+        "dataset_id": dataset_meta.get("dataset_id"),
+        "columns": dataset_meta["columns"],
+        "types": dataset_meta.get("types") or {},
+        "renamed": dataset_meta["renamed"],
+        "skipped_empty": dataset_meta.get("skipped_empty", 0),
+        "truncated": dataset_meta["truncated"],
+        "ws_client_id": f"api_exec_{project_id}",
+    }
+
+
+# ── 附件库（文件参数）────────────────────────────────────────────────────────
+
+async def _attachment_refs(db: AsyncSession, att_id: int) -> list:
+    """找出引用了这个附件的 multipart 用例，用于删除前拦截。"""
+    from skills.attachment_store import parse_ref
+
+    rows = (await db.execute(
+        select(ApiCase).where(ApiCase.body_type == "multipart")
+    )).scalars().all()
+    refs = []
+    for c in rows:
+        for field, val in (c.body or {}).items():
+            if isinstance(val, dict) and parse_ref(val.get("__file__")) == att_id:
+                refs.append({"case_id": c.id, "case_name": c.name, "field": field})
+    return refs
+
+
+@router.post("/api-test/attachments")
+async def upload_attachment(
+    file: UploadFile = File(...),
+    project_id: Optional[int] = Form(None),
+    name: str = Form(""),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """上传一个可被多个用例引用的文件参数。
+
+    字节落盘到 uploads/attachments/，库里只存元信息；同内容（sha256 相同）且同项目
+    的重复上传直接复用已有记录，不占第二份空间。
+    """
+    from skills.attachment_store import (
+        sanitize_filename, relative_path, resolve_abs, checksum_of, attachment_dict,
+    )
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="文件内容为空")
+    if len(raw) > settings.MAX_UPLOAD_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"附件超过 {settings.MAX_UPLOAD_SIZE // 1024 // 1024}MB 上限",
+        )
+
+    filename = sanitize_filename(file.filename or "")
+    ck = checksum_of(raw)
+
+    workspace_id = None
+    if project_id:
+        proj = (await db.execute(select(ApiProject).where(ApiProject.id == project_id))).scalar_one_or_none()
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        await check_access(db, proj, current_user, "接口项目")
+        workspace_id = proj.workspace_id
+
+    dup_cond = (ApiAttachment.project_id == project_id if project_id
+                else ApiAttachment.project_id == None)      # noqa: E711
+    dup = (await db.execute(
+        select(ApiAttachment).where(ApiAttachment.checksum == ck, dup_cond)
+    )).scalars().first()
+    if dup:
+        return {**attachment_dict(dup), "deduplicated": True}
+
+    att = ApiAttachment(
+        name=(name or "").strip() or filename,
+        filename=filename,
+        content_type=file.content_type or "application/octet-stream",
+        size=len(raw),
+        storage_path="",
+        checksum=ck,
+        project_id=project_id,
+        workspace_id=workspace_id,
+        created_by=current_user.username,
+    )
+    db.add(att)
+    target = None
+    try:
+        await db.flush()                      # 先拿 id 才能为存储文件命名
+        rel = relative_path(att.id, filename)
+        target = resolve_abs(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        att.storage_path = rel
+        await db.commit()
+        await db.refresh(att)
+    except Exception as e:
+        await db.rollback()
+        if target is not None:
+            try:
+                target.unlink(missing_ok=True)   # 元数据回滚了，落盘文件不能留成孤儿
+            except OSError:
+                pass
+        logger.error(f"[attachment] 保存失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"附件保存失败：{e}")
+    return {**attachment_dict(att), "deduplicated": False}
+
+
+@router.get("/api-test/attachments")
+async def list_attachments(
+    project_id: Optional[int] = None,
+    workspace_id: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """附件列表：本项目附件 + 全局附件（project_id 为空）。"""
+    from sqlalchemy import or_, false as sql_false
+    from skills.attachment_store import attachment_dict
+
+    conds = [ApiAttachment.project_id == None]          # noqa: E711 全局附件
+    if project_id:
+        conds.append(ApiAttachment.project_id == project_id)
+    stmt = select(ApiAttachment).where(or_(*conds)).order_by(ApiAttachment.created_at.desc())
+
+    if current_user.role != "admin":
+        if workspace_id is None:
+            stmt = stmt.where(sql_false())
+        else:
+            from tools.database import ProjectMember
+            m = await db.execute(select(ProjectMember).where(
+                ProjectMember.project_id == workspace_id,
+                ProjectMember.username == current_user.username,
+            ))
+            if not m.scalar_one_or_none():
+                stmt = stmt.where(sql_false())
+            else:
+                stmt = stmt.where(or_(ApiAttachment.workspace_id == workspace_id,
+                                      ApiAttachment.workspace_id == None))   # noqa: E711
+    elif workspace_id is not None:
+        stmt = stmt.where(or_(ApiAttachment.workspace_id == workspace_id,
+                              ApiAttachment.workspace_id == None))           # noqa: E711
+
+    rows = (await db.execute(stmt)).scalars().all()
+    return [attachment_dict(a) for a in rows]
+
+
+@router.delete("/api-test/attachments/{att_id}")
+async def delete_attachment(
+    att_id: int,
+    force: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """删除附件。被用例引用时默认拦下，否则用例会从“能跑”变成“报附件不存在”。"""
+    from skills.attachment_store import attachment_dict, delete_storage
+
+    att = (await db.execute(
+        select(ApiAttachment).where(ApiAttachment.id == att_id)
+    )).scalar_one_or_none()
+    if not att:
+        raise HTTPException(status_code=404, detail="附件不存在")
+    if current_user.role != "admin" and att.created_by and att.created_by != current_user.username:
+        raise HTTPException(status_code=403, detail="只能删除自己上传的附件")
+
+    if not force:
+        refs = await _attachment_refs(db, att_id)
+        if refs:
+            names = "、".join(f"{r['case_name']}({r['field']})" for r in refs[:5])
+            raise HTTPException(
+                status_code=409,
+                detail=f"该附件被 {len(refs)} 个用例引用：{names}；确认要删请传 force=true",
+            )
+
+    meta = attachment_dict(att)
+    await db.delete(att)
+    await db.commit()
+    removed = await delete_storage(meta)
+    return {"message": "已删除", "file_removed": removed}
+
+
+# ── 数据集（CSV 参数化入库）────────────────────────────────────────────────────
+
+async def _dataset_refs(db: AsyncSession, ds_id: int) -> list:
+    """找出引用了这个数据集的用例与计划步骤，删除前拦下来。
+
+    绑了数据集的用例被卸掉数据后不会报错，只会“只跑一行空数据”，
+    很难查，所以宁可直接拦在删除这一步。
+    """
+    refs = []
+    cases = (await db.execute(
+        select(ApiCase).where(ApiCase.dataset_id == ds_id)
+    )).scalars().all()
+    for c in cases:
+        refs.append({"kind": "case", "id": c.id, "name": c.name, "where": "用例默认数据集"})
+    steps = (await db.execute(
+        select(TestPlanStep, TestPlan.name, ApiCase.name)
+        .join(TestPlan, TestPlan.id == TestPlanStep.plan_id)
+        .outerjoin(ApiCase, ApiCase.id == TestPlanStep.case_id)
+        .where(TestPlanStep.dataset_id == ds_id)
+    )).all()
+    for step, plan_name, case_name in steps:
+        refs.append({
+            "kind": "plan_step", "id": step.id,
+            "name": plan_name or f"计划#{step.plan_id}",
+            "where": f"步骤「{case_name or step.case_id}」",
+        })
+    return refs
+
+
+@router.post("/api-test/datasets")
+async def upload_dataset(
+    file: UploadFile = File(...),
+    name: str = Form(""),
+    project_id: Optional[int] = Form(None),
+    keep_spaces: bool = Form(False),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """把 CSV 解成行数据入库，之后多次执行、定时任务、计划步骤都能直接引用。
+
+    存的是“解析后的行”而不是原始字节：列名规范化与编码探测在上传时就地定下来，
+    执行时不必再解一遍，也不必把文件留在磁盘上。
+    """
+    from skills.csv_driver import decode_csv_bytes, parse_csv_dataset
+    from skills.attachment_store import sanitize_filename
+    from skills.dataset_store import trim_rows, dataset_dict, rows_hint
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="文件内容为空")
+    if len(raw) > settings.MAX_UPLOAD_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"CSV 超过 {settings.MAX_UPLOAD_SIZE // 1024 // 1024}MB 上限",
+        )
+
+    content, encoding = decode_csv_bytes(raw)
+    try:
+        parsed = parse_csv_dataset(content, keep_spaces=bool(keep_spaces),
+                                   max_rows=settings.CSV_MAX_ROWS)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"CSV 解析失败: {e}")
+
+    if not parsed["rows"]:
+        raise HTTPException(
+            status_code=400,
+            detail="CSV 里没有可用数据行（首行是列名，至少需要一行数据；全空行会被跳过）",
+        )
+
+    kept, oversize = trim_rows(parsed["rows"])
+
+    workspace_id = None
+    if project_id:
+        proj = (await db.execute(select(ApiProject).where(ApiProject.id == project_id))).scalar_one_or_none()
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        await check_access(db, proj, current_user, "接口项目")
+        workspace_id = proj.workspace_id
+
+    source_file = sanitize_filename(file.filename or "", fallback="dataset.csv")[:512]
+    ds = ApiDataset(
+        name=(name or "").strip() or source_file,
+        project_id=project_id,
+        workspace_id=workspace_id,
+        columns=parsed["columns"],
+        types=parsed.get("types") or {},
+        rows=kept,
+        source_file=source_file,
+        encoding=encoding,
+        renamed=parsed["renamed"],
+        row_count=len(kept),
+        source_rows=parsed["total_parsed"],
+        truncated=bool(parsed["truncated"]),
+        oversize=bool(oversize),
+        created_by=current_user.username,
+    )
+    db.add(ds)
+    await db.commit()
+    await db.refresh(ds)
+    out = dataset_dict(ds, preview_rows=settings.DATASET_PREVIEW_ROWS)
+    typed = out["types"]
+    out["cast_errors"] = parsed.get("cast_errors", [])
+    out["cast_error_total"] = parsed.get("cast_error_total", 0)
+    out["message"] = f"数据集已保存：{rows_hint(ds)}、{len(ds.columns)} 列"
+    if typed:
+        pairs = "、".join(f"{c}:{t}" for c, t in list(typed.items())[:5])
+        out["message"] += f"；已按类型后缀转型：{pairs}"
+        if len(typed) > 5:
+            out["message"] += f" 等 {len(typed)} 列"
+    if out["cast_error_total"]:
+        out["message"] += (f"；⚠ {out['cast_error_total']} 个单元格转型失败，已保留原文本"
+                           "（执行时会按字符串发出）")
+    if ds.renamed:
+        pairs = "、".join(f"{k}→{v}" for k, v in list(ds.renamed.items())[:5])
+        out["message"] += f"；列名已规范化：{pairs}"
+    return out
+
+
+@router.get("/api-test/datasets")
+async def list_datasets(
+    project_id: Optional[int] = None,
+    workspace_id: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """数据集列表，只回元信息。
+
+    不传 project_id 时返回整个空间的可选数据集（测试计划步骤跨项目选数据）；
+    传了则只给“本项目 + 未绑项目”那部分。
+    """
+    from sqlalchemy import or_, and_, false as sql_false
+    from tools.database import ProjectMember
+    from skills.dataset_store import dataset_dict
+
+    stmt = select(ApiDataset).order_by(ApiDataset.created_at.desc())
+    scope = None
+
+    def _deny():
+        nonlocal scope
+        scope = sql_false() if scope is None else and_(scope, sql_false())
+
+    async def _is_member(ws_id: int) -> bool:
+        return bool((await db.execute(
+            select(ProjectMember).where(
+                ProjectMember.project_id == ws_id,
+                ProjectMember.username == current_user.username,
+            )
+        )).scalar_one_or_none())
+
+    if project_id:
+        proj = (await db.execute(select(ApiProject).where(ApiProject.id == project_id))).scalar_one_or_none()
+        if not proj:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        # 项目都要先过权限，否则拿别人的 project_id 就能探到它绑定的数据集名
+        await check_access(db, proj, current_user, "接口项目")
+        scope = or_(ApiDataset.project_id == project_id, ApiDataset.project_id == None)  # noqa: E711
+    if workspace_id is not None:
+        if current_user.role != "admin" and not await _is_member(workspace_id):
+            _deny()
+        else:
+            ws_scope = or_(ApiDataset.workspace_id == workspace_id, ApiDataset.workspace_id == None)  # noqa: E711
+            scope = ws_scope if scope is None else and_(scope, ws_scope)
+    elif current_user.role != "admin" and not project_id:
+        # 普通用户不给空间也不给项目时一律不给看，否则一个请求枚举全站数据集名
+        _deny()
+    if scope is not None:
+        stmt = stmt.where(scope)
+
+    rows = (await db.execute(stmt)).scalars().all()
+    return [dataset_dict(d) for d in rows]
+
+
+@router.get("/api-test/datasets/{dataset_id}")
+async def get_dataset(
+    dataset_id: int,
+    preview_rows: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """数据集详情，带前 N 行预览，用于确认列名与数据内容。"""
+    from skills.dataset_store import dataset_dict, rows_hint
+
+    ds = (await db.execute(
+        select(ApiDataset).where(ApiDataset.id == dataset_id)
+    )).scalar_one_or_none()
+    if not ds:
+        raise HTTPException(status_code=404, detail="数据集不存在")
+    await _require_dataset_access(db, ds, current_user, "查看数据集")
+    n = preview_rows if preview_rows else settings.DATASET_PREVIEW_ROWS
+    out = dataset_dict(ds, preview_rows=min(max(int(n), 0), 200))
+    out["hint"] = rows_hint(ds)
+    return out
+
+
+@router.delete("/api-test/datasets/{dataset_id}")
+async def delete_dataset(
+    dataset_id: int,
+    force: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """删除数据集。被用例或计划步骤引用时默认拦下，force=true 才强删。"""
+    ds = (await db.execute(
+        select(ApiDataset).where(ApiDataset.id == dataset_id)
+    )).scalar_one_or_none()
+    if not ds:
+        raise HTTPException(status_code=404, detail="数据集不存在")
+    await _require_dataset_access(db, ds, current_user, "删除数据集")
+
+    if not force:
+        refs = await _dataset_refs(db, dataset_id)
+        if refs:
+            names = "、".join(f"{r['name']}({r['where']})" for r in refs[:5])
+            raise HTTPException(
+                status_code=409,
+                detail=f"该数据集被 {len(refs)} 处引用：{names}；确认要删请传 force=true",
+            )
+
+    await db.delete(ds)
+    await db.commit()
+    return {"message": "已删除"}
+
+
+async def _require_dataset_access(db: AsyncSession, ds, current_user: User, action: str) -> None:
+    """数据集权限：绑了项目的走项目校验，未绑项目的只让所属空间成员动。"""
+    if ds.project_id:
+        proj = (await db.execute(select(ApiProject).where(ApiProject.id == ds.project_id))).scalar_one_or_none()
+        if proj:
+            await check_access(db, proj, current_user, "数据集")
+        return
+    if current_user.role == "admin" or not ds.workspace_id:
+        return
+    await check_workspace_member(db, ds.workspace_id, current_user, action)
 
 
 @router.post("/api-test/projects/{project_id}/execute")

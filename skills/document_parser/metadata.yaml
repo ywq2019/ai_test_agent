@@ -1,17 +1,17 @@
 name: "文档解析器"
-version: "1.1.0"
+version: "1.3.0"
 category: "document-parsing"
-description: "解析PDF和Word等格式的产品需求文档，提取功能点、业务规则、校验逻辑等结构化信息"
+description: "解析PDF和Word等格式的产品需求文档，提取功能点、业务规则、校验逻辑等结构化信息；也支持传入一个需求文件夹，递归合并其中全部可解析文档，并将目录内的原型图/截图归集为 image_paths 交给视觉解读链路"
 author: "UITest Agent Team"
 created_at: "2026-06-18"
-last_updated: "2026-06-23"
+last_updated: "2026-10-26"
 
 parameters:
   document_path:
     type: string
     required: true
-    description: "文档文件路径"
-    example: "./requirements.docx"
+    description: "文档文件路径，或一个需求文件夹路径（传目录时递归解析其中所有支持格式的文件并合并文本）"
+    example: "./tests/integration/测试用例/扫描仪社区第一期"
 
   file_type:
     type: string
@@ -47,10 +47,22 @@ output:
       description: "提取的全文内容"
     metadata:
       type: object
-      description: "格式相关的元数据（encoding、tables等）"
+      description: "格式相关的元数据（encoding、tables等）；文件夹来源时含 format=directory、files、skipped、truncated"
     structured:
       type: object
       description: "结构化提取结果（sections/functional_points/validation_rules/business_flows）"
+    file_count:
+      type: integer
+      description: "实际解析成功的文件数（仅文件夹来源；单文件为1）"
+    files:
+      type: array
+      description: "每个已解析文件的来源清单：{path, format, chars, paragraph_count}"
+    skipped:
+      type: array
+      description: "被跳过的文件及原因：{path, reason}（不支持的格式、空文件、超过体积上限等，不报错）"
+    image_paths:
+      type: array
+      description: "需求文件夹内收集到的图片绝对路径（仅目录来源；PNG/JPG/GIF/WEBP/BMP，单张≤5MB、上限20张），供视觉模型逐张解读为文字"
 
 triggers:
   - "解析文档"
@@ -59,6 +71,10 @@ triggers:
   - "文档分析"
   - "解析需求"
   - "读取文档"
+  - "解析需求文件夹"
+  - "解析整个目录"
+  - "收集需求图片"
+  - "解析原型图"
 
 dependencies:
   - pypdf2
@@ -79,5 +95,7 @@ supported_formats:
   - ".htm"
   - ".pptx"
   - ".json"
+  - "directory（需求文件夹，递归包含上述格式）"
+  - ".png / .jpg / .jpeg / .gif / .webp / .bmp（需求图片：不参与文本合并，只收集为 image_paths）"
 
 risk_level: low

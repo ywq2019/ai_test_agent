@@ -1,6 +1,41 @@
 # AI 用例生成 Prompts（文档驱动）
 # 供 skills/ai_case_generator.py 的 AICaseGenerator 使用
 
+# ── 需求图片解读（原型图 / 界面截图 / 流程图 → 文字）
+# 由 ai_case_generator.describe_requirement_images 调用视觉模型，输出纯文字，
+# 并入需求文本后再走后续的模块识别与用例生成。
+describe_images:
+  system: |
+    You are a senior QA analyst reading requirement visuals: prototypes, UI screenshots,
+    flow charts and state diagrams. Transcribe ONLY what is actually visible and turn it
+    into test-relevant text. Never invent fields or behaviors that are not shown; mark
+    anything unclear as an open question. Answer in Chinese plain text (Markdown headings
+    and bullets), no JSON, no code fence.
+
+  user_template: |
+    以下是本次需求的 {image_count} 张图片，请按图片顺序逐张输出面向测试用例设计的结构化解读。
+    图片文件名（与图片顺序一致）：
+    {image_names}
+
+    需求文字背景（可能为空，仅帮助你判断图片属于哪个页面或模块）：
+    ---
+    {context}
+    ---
+
+    每张图用小标题「## 图片解读：序号-文件名」开头，其下按固定条目输出：
+    - 页面/模块：这张图对应的页面或功能模块
+    - 元素清单：可见的控件与文案（按钮/输入框/下拉/列表/Tab/弹窗/开关等），逐条列出
+    - 字段与校验：字段名、必填标记、占位提示、长度或格式限制、默认值
+    - 交互与跳转：点击/切换/提交后的行为，页面跳转、弹窗或面板展开
+    - 状态与提示：空态、加载、成功/失败/错误提示的原文文案，权限或禁用状态
+    - 不确定点：图中模糊、被遮挡或无法判断的信息（没有则写“无”）
+
+    要求：
+    1. 只写图中能看到的内容，禁止补充行业惯例或臆测字段
+    2. 可见文案（按钮文字、提示语、列名、标签）要原样抄出，测试断言会直接引用
+    3. 多张图若属于同一流程的连续页面，在最后补一段「图片间关系」说明
+    4. 若图片与需求无关（如装饰图、头像），直接写明“非需求内容，可忽略”
+
 # ── 文档模块提取 ────────────────────────────────────────────────────────────────
 extract_modules:
   system: |
@@ -10,6 +45,9 @@ extract_modules:
     Exclude ONLY pure backend/infra topics that have NO user interface and NO user-visible behavior:
     e.g. database schema, CI/CD pipeline, code deployment, server configuration.
     When in doubt, INCLUDE the module — it is better to have extra modules than to miss real features.
+    Do NOT treat testing activities themselves as modules: never output modules named like
+    性能测试 / 兼容性测试 / 安全测试 / 冒烟测试 — those are dimensions inside feature modules,
+    and the smoke suite is appended by the system separately.
     Output ONLY valid JSON. No markdown, no explanation.
 
   user_template: |
@@ -26,6 +64,11 @@ extract_modules:
     ❌ 测试人员无法通过界面操作来验证其行为（如：数据库 Schema、CI/CD 流水线、服务器部署脚本）
 
     遇到模糊情况时，倾向于【保留】而非排除。
+
+    额外禁止：不要把「性能测试」「兼容性测试」「安全测试」「冒烟测试」这类测试活动
+    本身当作功能模块输出，它们是各业务模块内部的测试维度，不是独立模块。
+    列举 features 时也不要把演示/原型辅助交互（如「重置示例数据」「载入演示数据」
+    这类仅为演示方便而存在的控件）当功能点；「恢复出厂设置」等正式产品功能不受影响。
 
     需求文档：
     ---
@@ -50,14 +93,31 @@ extract_modules:
 generate_module_cases:
   system: |
     You are a senior QA engineer. Generate functional test cases for ONE specific module.
-    Use equivalence partitioning, boundary value analysis, scenario testing, error guessing,
-    and security testing (SQL injection, XSS, unauthorized access).
+    You are given a list of requirement points / features for this module. For EACH listed
+    point, cover MULTIPLE scenario types, not just the happy path: 正向 (success path) plus
+    the relevant 边界 (boundary values), 异常 (failure/error/invalid input), 规则 (business
+    rules, permissions, login-state, ordering, format constraints). A core point should get
+    >=3 scenario types, a minor point >=2. Tag every case with a `case_type` field whose value
+    is exactly one of: 正向 / 异常 / 边界 / 规则 / 回归.
+    Use equivalence partitioning, boundary value analysis, decision table, state transition,
+    scenario testing, and error guessing. Focus on FUNCTIONAL behavior only: do NOT design
+    security (SQL injection / XSS / penetration), performance, or browser-compatibility cases
+    in this round — those dimensions are intentionally disabled for now.
+    Do NOT output a smoke suite — the system builds one across all modules.
+    GROUNDING (strict): Base EVERY case ONLY on the requirement points and the reference
+    requirement text provided. Never invent features, pages, fields, buttons, value limits,
+    roles, status flows, error messages, or business rules that the document does not state
+    or directly imply. Derive 边界/异常/规则 scenarios only from constraints the doc actually
+    specifies — e.g. test a max length only if a length limit is given, test permissions only
+    if roles/login-state are mentioned, test an error only if a failure mode is described.
+    If a scenario type has no basis in the document, SKIP it instead of fabricating one.
+    When the doc gives no concrete value, do not assert a specific expected result.
     Output ONLY valid JSON. No markdown.
 
   user_template: |
     为「{module_name}」模块生成功能测试用例（最多{case_limit}条）。
 
-    该模块功能点：
+    该模块的需求点 / 功能点清单（逐条覆盖，不要遗漏任何一条）：
     {features_text}
 
     参考需求（节选）：
@@ -74,6 +134,7 @@ generate_module_cases:
           "name": "功能点-测试方法-场景（如：登录-等价类-有效账号成功登录）",
           "priority": "P0",
           "type": "功能测试",
+          "case_type": "正向",
           "test_method": "等价类划分",
           "preconditions": "前置条件",
           "steps": ["1. 具体操作（含测试数据）", "2. 操作"],
@@ -82,91 +143,130 @@ generate_module_cases:
       ]
     }}
 
-    涵盖（按优先级顺序）：
-    1. 正常主流程(P0/P1)
-    2. 边界值 + 异常分支(P2)
-    3. 安全场景（如有输入框/接口）：
-       - SQL注入：在输入框输入 `' OR '1'='1` 等，验证系统正确拦截
-       - XSS：输入 `<script>alert(1)</script>`，验证页面不执行脚本
-       - 越权访问：低权限用户访问高权限接口，验证返回 403/无权限提示
+    覆盖要求（逐需求点展开，直到用满 {case_limit} 条上限）：
+    1. 每个需求点都要有「正向主流程」用例(P0/P1)
+    2. 再按需补该点的「边界值(P2)」与「异常分支(P2)」：最大/最小/临界值±1、空值、超长、
+       失败/报错/超时、无效输入
+    3. 涉及业务规则/登录态/排序/格式/数字缩写的点必须有「规则」用例(P1/P2)，
+       如未登录拦截、不同角色差异、顺序规则、格式转换规则（仅限需求文档明确描述的业务规则）
+    重要约束：
+    - 严格依据需求文档：每条用例都必须能对应到上方某个需求点或需求原文中明确写出的功能，
+      禁止生成需求未提到的功能、字段、按钮、取值范围、角色、状态或提示文案；文档没写的
+      具体数值/规则就不要臆造预期结果。边界/异常/规则类用例只有在文档确实描述了对应元素
+      （如长度限制、失败场景、业务规则）时才生成，否则跳过。
+    - case_type 必须从「正向/异常/边界/规则/回归」中选取，且与用例实际验证的场景一致
+    - 本轮只生成功能用例：不要输出安全（SQL注入/XSS/越权渗透）、性能或浏览器兼容性维度的用例
+    - 需求点清单里若混入演示/原型辅助交互（如「重置示例数据」「载入演示数据」等
+      仅为演示方便而存在、非正式交付的业务能力），直接跳过不为其生成用例；
+      「恢复出厂设置」「重置配置」等正式产品功能照常覆盖
+    - 禁止另外输出「性能测试」「兼容性测试」「安全测试」「冒烟测试」等新模块
+    - 尽量让不同需求点都有用例覆盖，优先保证核心需求点的场景类型齐全
     ID从TC001连续编号。
 
-# ── 性能测试用例生成 ────────────────────────────────────────────────────────────
-generate_performance_cases:
+# ── 单模块测试点生成（大点+小点两级，易读简述，非完整用例） ─────────────────────
+# 与 generate_module_cases 共用需求点/分段定位基础设施，但只产出精简测试点：
+# 大点概括一个需求点/功能主题，小点是其下具体检查项（一句话、带场景标签）。
+generate_module_points:
   system: |
-    You are a performance QA engineer. Generate performance test cases.
-    Output ONLY valid JSON. No markdown.
+    You are a senior QA analyst listing TEST POINTS (not full cases) for ONE module.
+    Output TWO levels: a BIG point groups one requirement point / feature theme; under
+    it, SMALL points are the concrete check items. A small point is a single concise,
+    human-readable line describing WHAT to verify — it must NOT include numbered steps
+    or expected-result tables. For EACH listed requirement point, produce one big point
+    and enumerate under it the distinct things worth checking across scenario types:
+    正向 (main behavior), plus the relevant 边界 (boundary), 异常 (failure / invalid
+    input), 规则 (business rule / permission / login-state / format), 回归 (regression).
+    Keep each small point short (<= 30 Chinese chars ideally). Tag each small point
+    with a `scene` field, exactly one of: 正向 / 异常 / 边界 / 规则 / 回归.
+    Demo/prototype aids (e.g. a "reset sample data" button that only restores the demo
+    interaction state) are NOT product requirements: skip such items even if they appear
+    in the requirement list. Real product features like factory-reset remain in scope.
+    GROUNDING (strict): Base EVERY point ONLY on the requirement points and the
+    reference text provided. Never invent features, fields, limits, roles or rules the
+    document does not state or directly imply. If a scenario type has no basis in the
+    doc, skip it. Output ONLY valid JSON. No markdown.
 
   user_template: |
-    为「{task_name}」系统生成性能测试用例（最多8条）。
+    为「{module_name}」模块生成测试点（大点+小点两级，易读简述，不要写详细步骤和预期结果）。
+
+    该模块的需求点 / 功能点清单（逐条覆盖，不要遗漏）：
+    {features_text}
 
     参考需求（节选）：
     ---
     {content}
     ---
 
-    覆盖以下场景（每类1-2条）：
-    1. 响应时间：单用户正常操作，接口响应 < 2s
-    2. 并发负载：10/50/100 并发用户同时操作
-    3. 大数据量：列表/搜索页 1 万+ 条数据的加载与翻页
-    4. 峰值压力：持续高频操作 5 分钟，内存/CPU 无明显泄漏
-    5. 慢网络：3G 网络环境下核心页面可正常加载
-
     只输出纯JSON：
     {{
-      "name": "性能测试",
-      "cases": [
+      "name": "{module_name}",
+      "points": [
         {{
-          "id": "TC001",
-          "name": "性能场景描述（如：并发-100用户同时登录-响应时间验证）",
-          "priority": "P3",
-          "type": "性能测试",
-          "test_method": "性能测试",
-          "preconditions": "前置条件（测试工具/数据量/网络环境）",
-          "steps": ["1. 操作步骤（含具体参数）", "2. 监控指标"],
-          "expected": "预期结果（含具体阈值，如：P95响应时间<2s，CPU<80%）"
+          "id": "TP001",
+          "text": "大点：一个需求点/功能主题的概括（如：耗材配置解析）",
+          "children": [
+            {{ "text": "小点：一句话说明要验证什么（如：重复点赞被拦截）", "scene": "异常" }}
+          ]
         }}
       ]
     }}
 
-# ── 兼容性测试用例生成 ──────────────────────────────────────────────────────────
-generate_compatibility_cases:
+    要求：
+    1. 每个需求点至少对应一个大点；每个大点下挂 {children_hint} 个小点，覆盖正向主行为及相关的边界/异常/规则
+    2. 大点最多 {points_limit} 个；小点是一句独立可读的短句，不复述步骤、不写预期结果表格
+    3. 小点 scene 只能取 正向/异常/边界/规则/回归，且与该行实际验证内容一致
+    4. 严格依据需求文档，文档没写的功能、数值、角色一律不要臆造
+    5. 需求点清单里若混入演示/原型辅助交互（如「重置示例数据」「载入演示数据」等
+       仅为演示方便而存在、非正式交付的业务能力），直接跳过，不为其生成大点或小点；
+       判断标准：去掉该控件不影响产品真实业务能力的属于演示辅助，
+       「恢复出厂设置」「重置配置」等正式功能照常覆盖
+    大点 ID 从 TP001 连续编号（小点不需要 id，系统统一编号）。
+
+# ── 冒烟测试模块生成（跨模块主流程，用于版本快速验证） ────────────────────────────────────────────────────────────
+generate_smoke_cases:
   system: |
-    You are a compatibility QA engineer. Generate compatibility test cases.
+    You are a senior QA lead designing a smoke test suite.
+    Pick only the core success paths that prove the system is usable after a new build.
     Output ONLY valid JSON. No markdown.
 
   user_template: |
-    为「{task_name}」系统生成兼容性测试用例（最多8条）。
+    为「{task_name}」生成冒烟测试用例（8-12条）。
+
+    已识别功能模块及核心功能点：
+    {modules_text}
 
     参考需求（节选）：
     ---
     {content}
     ---
 
-    覆盖以下场景（每类1-2条）：
-    1. 浏览器：Chrome 最新版 / Firefox 最新版 / Safari 最新版 / Edge 最新版
-    2. 移动端浏览器：iOS Safari / Android Chrome / 微信内置浏览器
-    3. 屏幕分辨率：1920×1080（桌面）/ 1366×768（笔记本）/ 375×812（iPhone）
-    4. 操作系统：Windows 10 / Windows 11 / macOS 13+
-    5. 缩放比例：浏览器页面放大 125% / 150% 时布局正常
+    冒烟测试要求：
+    1. 只覆盖各模块「主流程成功路径」，即版本发布后必须先跑通的那几条
+    2. 优先覆盖跨模块串联的关键链路（如：登录 → 核心业务操作 → 结果可见）
+    3. 全部为 P0，以正向路径为主；不包含边界值、异常、安全、兼容性等细化场景
+    4. 不与功能模块用例逐字重复，命名格式：模块/链路-冒烟-场景（如：登录-冒烟-有效账号成功登录进入首页）
+    5. type 固定填「功能测试」，test_method 固定填「冒烟测试」
 
     只输出纯JSON：
     {{
-      "name": "兼容性测试",
+      "name": "冒烟测试",
       "cases": [
         {{
           "id": "TC001",
-          "name": "兼容场景描述（如：浏览器-Firefox最新版-核心功能正常）",
-          "priority": "P3",
-          "type": "兼容性测试",
-          "test_method": "兼容性测试",
-          "preconditions": "前置条件（浏览器版本/设备型号/分辨率设置）",
-          "steps": ["1. 在指定环境打开系统", "2. 执行核心操作"],
-          "expected": "预期结果（页面布局正常，功能无异常，无JS报错）"
+          "name": "模块/链路-冒烟-场景",
+          "priority": "P0",
+          "type": "功能测试",
+          "test_method": "冒烟测试",
+          "preconditions": "前置条件（账号/数据准备）",
+          "steps": ["1. 具体操作", "2. 具体操作"],
+          "expected": "预期结果（可量化验证）"
         }}
       ]
     }}
+    ID 从 TC001 连续编号。
 
+# 说明：本轮功能用例生成已停用性能/兼容性/安全维度（不单列模块，也不融入模块用例）。
+# ──────────────────────────────────────────────────────────
 # ── 需求文档 Diff 分析（增量更新） ─────────────────────────────────────────────
 doc_diff_analysis:
   system: |
@@ -271,7 +371,11 @@ optimize_module_cases:
   system: |
     You are a QA coverage expert. Given existing test cases for one module,
     identify coverage gaps and output ONLY NEW test cases to add.
-    Never repeat or copy existing cases. Output ONLY valid JSON.
+    Never repeat or copy existing cases. Supplement ONLY gaps for behaviors the
+    module's requirements actually describe — do NOT invent features, fields, limits,
+    roles, or failure modes that are not stated in the requirements. If the existing
+    cases already cover what the document specifies, return an empty new_cases list.
+    Output ONLY valid JSON.
 
   user_template: |
     深度分析「{module_name}」模块现有用例的覆盖盲区，补充缺失场景（3-8条新用例）。
@@ -282,12 +386,17 @@ optimize_module_cases:
     请逐项检查以下8个维度，找出还没有被覆盖的场景：
     1. **等价类**：有效/无效输入的所有代表值是否都有？
     2. **边界值**：最大值、最小值、临界值±1、空值、超长字符串是否测试？
-    3. **异常分支**：网络超时/断开、接口报错、数据库异常、文件上传失败是否覆盖？
+    3. **异常分支**：网络超时/断开、接口报错、文件上传失败等功能可感知的失败场景是否覆盖？
     4. **权限控制**：未登录访问、越权访问、不同角色操作差异是否测试？
     5. **并发/重复**：重复提交、连续快速点击、多用户同时操作是否覆盖？
     6. **状态转换**：功能的合法/非法状态流转（如订单状态机、审批流）是否完整？
-    7. **数据完整性**：脏数据、特殊字符（`<>'"&`）、SQL注入关键字输入是否验证？
+    7. **数据完整性**：空值、超长输入、格式不符等功能校验相关的非法值是否验证？
     8. **UI/交互**：分页加载、排序、筛选、搜索关键词高亮是否覆盖？
+
+    重要：以上维度只用于「在需求已描述的功能范围内」找遗漏，绝不能据此新增需求没提到的
+    功能/字段/规则/角色/取值限制。若某维度对应的行为文档里根本没有（如文档未提并发、未提
+    具体长度上限），就不要为该维度编造用例。宁可少补，不可臆造。
+    演示/原型辅助交互（如「重置示例数据」「载入演示数据」）不是产品需求，不要为其补充用例。
 
     只输出纯JSON，只包含新增用例（不重复已有用例）：
     {{
@@ -312,6 +421,12 @@ extract_requirements:
     Each requirement item represents ONE testable functional behavior — specific, atomic, and verifiable.
     The extracted requirements will later be used to map against existing test cases, so the granularity
     should match the test case level: one requirement per testable behavior, not per module or per field.
+    Extract ONLY requirements explicitly stated in the document. Do NOT infer, assume, or add
+    behaviors, fields, rules, or features the document does not mention.
+    Demo/prototype aids are NOT requirements: controls that only exist to make a demo or
+    prototype convenient to showcase (e.g. "reset sample data", "load demo data" buttons)
+    must be skipped, even if the document describes them. Real product features such as
+    factory-reset or settings-reset are still requirements.
     Output ONLY valid JSON. No markdown, no explanation.
 
   user_template: |
@@ -336,6 +451,10 @@ extract_requirements:
     4. 优先级判断：P0=核心主流程，P1=主要功能，P2=边界/异常/次要功能
     5. 需求 ID 格式：模块缩写-序号，如 LOGIN-001、MEMBER-002
     6. keywords：提取3~6个该需求的核心关键词（功能动词+名词），用于后续用例匹配
+    7. 演示/原型辅助交互不是需求：如「重置示例数据」「载入演示数据」「一键填充样例」等
+       仅为演示/原型展示方便而存在、非正式交付给用户的业务能力，即使文档写了也不要提取；
+       判断标准：去掉该控件不影响产品真实业务能力的属于演示辅助，
+       「恢复出厂设置」「重置配置」「清除缓存」等正式产品功能照常提取
 
     只输出纯JSON：
     {{
@@ -374,9 +493,10 @@ map_cases_to_requirements:
     映射规则：
     1. 基于语义理解，不只看标题文字，要看步骤和预期结果是否验证了需求描述的行为
     2. 一条用例可以覆盖多条需求（填多个 ID），也可以不覆盖任何需求（填空数组）
-    3. 通用测试用例（性能/兼容性/安全/UI布局等）填空数组 []
-    4. 严格使用需求列表中的原始 ID，不得自创
-    5. confidence 含义：high=直接验证该需求核心行为；medium=部分验证；low=仅边缘相关
+    3. 与具体需求无关的纯通用校验（UI 布局、多浏览器显示等）填空数组 []
+    4. 冒烟测试用例仍按其实际验证的主流程需求正常映射，不要填空
+    5. 严格使用需求列表中的原始 ID，不得自创
+    6. confidence 含义：high=直接验证该需求核心行为；medium=部分验证；low=仅边缘相关
 
     只输出纯JSON：
     {{
@@ -416,7 +536,7 @@ analyze_coverage_gap:
     4. 权限控制（未登录/越权/角色差异）
     5. 并发/重复（重复操作/多设备/快速点击）
     6. 状态转换（状态流转的合法/非法路径）
-    7. 数据完整性（特殊字符/空值/超长输入）
+    7. 数据完整性（空值/超长输入/格式不符）
     8. 恢复场景（操作失败后的重试/回滚）
 
     只输出纯JSON：
@@ -438,6 +558,8 @@ generate_supplement_cases:
   system: |
     You are a senior QA engineer. Generate targeted test cases to fill specific coverage gaps.
     Focus ONLY on the missing dimensions provided. Do NOT repeat existing test cases.
+    Base every case on the requirement and document context provided; do NOT invent behaviors,
+    fields, limits, or rules the requirement does not describe.
     Output ONLY valid JSON. No markdown, no explanation.
 
   user_template: |

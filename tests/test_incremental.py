@@ -219,8 +219,6 @@ class TestPromptLoader:
             ("code_analyze.yaml", "generate_diff_cases"),
             ("ai_case_gen.yaml", "extract_modules"),
             ("ai_case_gen.yaml", "merge_module_cases"),
-            ("ui_case_gen.yaml", "extract_page_modules"),
-            ("ui_case_gen.yaml", "optimize_module_cases"),
         ]
         for f, k in yamls:
             p = get_prompt(f, k)

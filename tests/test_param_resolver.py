@@ -161,6 +161,66 @@ def test_resolve_obj_passthrough():
     assert resolve_obj(True) is True
 
 
+# ── 变量值不被二次求值（A7）─────────────────────────────────────────────────
+# 数据集入库共享后，CSV 单元格就成了别人写的文件。要是单元格里写 {{env(PATH)}}
+# 会被真的求值，数据文件等于半个脚本，能顺着读到服务器环境变量。
+
+def test_var_value_env_not_evaluated():
+    import os
+    from skills.param_resolver import resolve_str
+    os.environ["A7_LEAK_PROBE"] = "should-not-appear"
+    result = resolve_str("{{var:cell}}", var_store={"cell": "{{env(A7_LEAK_PROBE)}}"})
+    assert result == "{{env(A7_LEAK_PROBE)}}"
+    assert "should-not-appear" not in str(result)
+
+
+def test_var_value_gvar_not_evaluated():
+    from skills.param_resolver import resolve_str, _gvar_cache
+    _gvar_cache["token"] = "SECRET"
+    try:
+        result = resolve_str("t={{var:cell}}", var_store={"cell": "{{gvar:token}}"})
+        assert result == "t={{gvar:token}}"
+    finally:
+        _gvar_cache.pop("token", None)
+
+
+def test_var_value_nested_var_not_evaluated():
+    from skills.param_resolver import resolve_str
+    result = resolve_str("{{var:a}}", var_store={"a": "{{var:b}}", "b": "real"})
+    assert result == "{{var:b}}"
+
+
+def test_fn_args_still_receive_var_value():
+    """函数入参里的变量必须落地成真实值，不能把哨兵哈希出去。
+
+    {{md5({{var:pwd}})}} 是能用的写法，改成延后写回时最容易在这里翻车，
+    而且错了以后服务端只是“签名不对”，很难联想到解析器。
+    """
+    import hashlib
+    from skills.param_resolver import resolve_str
+    result = resolve_str("{{md5({{var:pwd}})}}", var_store={"pwd": "hunter2"})
+    assert result == hashlib.md5(b"hunter2").hexdigest()
+
+
+def test_custom_fn_args_receive_var_value():
+    from skills.param_resolver import resolve_str
+    scripts = [{"name": "echo", "code": "result = args[0] if args else ''"}]
+    result = resolve_str("{{echo({{var:v}})}}", var_store={"v": "hi"}, custom_scripts=scripts)
+    assert result == "hi"
+
+
+def test_no_sentinel_leaks_into_output():
+    from skills.param_resolver import resolve_str
+    weird = "a\x00b#c0#\x00d"
+    result = resolve_str("{{var:p}}", var_store={"p": weird})
+    assert result == weird
+
+
+def test_plain_text_var_value_unchanged():
+    from skills.param_resolver import resolve_str
+    assert resolve_str("{{var:a}}-{{var:b}}", var_store={"a": "x", "b": "y"}) == "x-y"
+
+
 # ── 测试 _exec_custom_fn 自定义脚本 ──────────────────────────────────────────
 
 def test_custom_fn_named_function():

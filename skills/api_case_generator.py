@@ -34,6 +34,276 @@ def _get_llm_config():
     }
 
 
+# ── 技能方法论注入（接口用例生成链路）─────────────────────────────────────────
+# 与 ai_case_generator._inject_methodology 同语义：技能目录下 metadata.yaml 声明
+# applies_to=api_case_generation 与所属 stage，methodology.md 的内容拼到该阶段
+# system prompt 末尾。技能被删/禁用/无内容时片段为空，保持原有行为。
+_STAGE_HEADERS = {
+    "api_scope": "## 接口分组方法论（来自已启用技能，最终仍只输出约定的 JSON）",
+    "api_scene_planning": "## 接口测试场景矩阵（来自已启用技能，规划场景时逐类取舍，最终仍只输出约定的 JSON）",
+    "api_case_design": "## 接口用例设计与请求构造规范（来自已启用技能，必须系统应用，最终仍只输出约定的 JSON）",
+}
+
+
+def inject_api_methodology(system_prompt: Optional[str], stage: str) -> str:
+    """返回追加了该阶段技能方法论的 system_prompt；无方法论或桥接异常时原样返回。"""
+    base = (system_prompt or "").rstrip()
+    try:
+        from skills.case_skill_bridge import load_methodology
+        frag = load_methodology(stage)
+    except Exception as e:
+        logger.debug(f"case_skill_bridge 注入 {stage} 方法论跳过: {e}")
+        return base
+    if not frag:
+        return base
+    return f"{base}\n\n{_STAGE_HEADERS.get(stage, '## 方法论（来自已启用技能）')}\n{frag}"
+
+
+def log_applied_api_skills() -> None:
+    """打印本次接口用例生成实际生效的技能清单，便于事后确认菜单与生成一致。"""
+    try:
+        from skills.case_skill_bridge import API_STAGES, applied_summary
+        summary = applied_summary(API_STAGES)
+        logger.info(f"接口用例生成生效技能: {summary}")
+    except Exception as e:
+        logger.debug(f"接口用例生成技能清单获取跳过: {e}")
+
+
+# ── 统一响应体的业务码识别与校验 ────────────────────────────────────────────────
+# 后端普遍把业务结果放在响应体 code 字段里、HTTP 状态码恒为 200。只断言 status_code
+# 会让「HTTP 200 + 业务失败」假通过：实测点赞接口在未点赞时返回
+# {"code":502,"msg":"你还没有点赞呢"} 且 HTTP 200，用例仍显示通过，等于没校验。
+_BIZ_CODE_KEYS = (
+    "code", "errcode", "errorcode", "error_code", "resultcode", "result_code",
+    "retcode", "bizcode", "subcode", "status", "state",
+)
+# 值为布尔的统一响应体（success=true/false）
+_BIZ_FLAG_KEYS = ("success", "ok")
+# 业务码之外的提示字段：异常流保留这些断言是安全的
+_BIZ_MSG_KEYS = ("msg", "message", "error", "errmsg", "err_msg", "error_msg")
+# 每次请求都会变的字段：写成 equals 固定值下次执行必失败，最多只能 exists
+_VOLATILE_KEYS = (
+    "reqid", "requestid", "traceid", "spanid", "logid", "uuid", "nonce",
+    "timestamp", "server_time", "servertime", "currenttime", "now",
+    "sign", "signature", "token", "expiresin", "date",
+)
+# 探测到失败码时，正常流预期的约定成功码。宁可让用例失败暴露问题，
+# 也不能把探测到的失败码固化成预期（那等于把缺陷判成通过）。
+_BIZ_FAIL_FALLBACK = 0
+
+
+def _leaf_key(path: str) -> str:
+    """JSONPath 叶子字段名：$.data.user_list[0].req_id → req_id。"""
+    p = (path or "").strip()
+    if not p:
+        return ""
+    tail = re.split(r"[.\[]", p.rstrip("]"))[-1]
+    return tail.strip().strip("'\"")
+
+
+def _is_volatile_path(path: str) -> bool:
+    """该路径的叶子字段是否每次请求都会变（reqId / timestamp / token…）。"""
+    key = _leaf_key(path).lower().replace("-", "_")
+    return key in _VOLATILE_KEYS or key.replace("_", "") in _VOLATILE_KEYS
+
+
+def _json_path_get(data: Any, path: str, default: Any = _MISSING) -> Any:
+    """模块级 JSONPath 取值（$.a.b[0]），取不到返回 default（区别于 None）。"""
+    try:
+        cur = data
+        for part in (path or "").lstrip("$").lstrip(".").split("."):
+            if not part:
+                continue
+            if "[" in part:
+                key, idx_str = part.split("[", 1)
+                if key:
+                    cur = cur[key]
+                cur = cur[int(idx_str.rstrip("]"))]
+            else:
+                cur = cur[part]
+        return cur
+    except (KeyError, TypeError, IndexError, ValueError):
+        return default
+
+
+def _find_biz_code_path(real_json: Any) -> str:
+    """定位统一响应体里的业务码字段路径（只认顶层字段），识别不到返回空串。"""
+    if not isinstance(real_json, dict):
+        return ""
+    lowered = {str(k).lower(): k for k in real_json.keys()}
+    for cand in _BIZ_CODE_KEYS:
+        k = lowered.get(cand)
+        if k is not None and not isinstance(real_json[k], (dict, list)):
+            return f"$.{k}"
+    for cand in _BIZ_FLAG_KEYS:
+        k = lowered.get(cand)
+        if k is not None and isinstance(real_json[k], bool):
+            return f"$.{k}"
+    return ""
+
+
+# 业务码语义判不准（unknown）时，用同层提示语字段兜底识别失败态：很多后端用 code=1
+# 作通用失败（参数错误 / 非法等），1 既非 0/2xx 也非 >=400，只看码值会漏判成 unknown，
+# 于是把 code=1 / msg=Invalid Parameter 这类失败结果固化成正常流预期。结合 msg 措辞纠偏。
+_BIZ_MSG_KEYS = ("msg", "message", "error", "errorMsg", "errmsg", "err_msg", "reason", "detail")
+# 仅收录「几乎不会出现在成功提示语里」的失败词，避免把成功响应误判成失败。
+_BIZ_FAIL_MSG_WORDS = (
+    "invalid", "error", "illegal", "fail",
+    "非法", "失败", "错误", "无效", "不存在", "缺少",
+    "为空", "无权限", "未授权", "不允许", "校验不通过",
+)
+
+
+def _biz_msg_indicates_failure(container: Any) -> bool:
+    """响应对象同层提示语字段是否明显是失败措辞（仅在业务码语义 unknown 时作辅助判据）。"""
+    if not isinstance(container, dict):
+        return False
+    for k in _BIZ_MSG_KEYS:
+        v = container.get(k)
+        if isinstance(v, str) and v:
+            low = v.lower()
+            if any(w in low for w in _BIZ_FAIL_MSG_WORDS):
+                return True
+    return False
+
+
+def _classify_biz_code(value: Any, container: Any = None) -> str:
+    """业务码语义：success / failure / unknown（判不准就说是 unknown）。
+
+    container 是业务码所在的那一层响应对象（可选）。当码值语义落在 unknown（如 code=1/-1
+    这类既非 0/2xx 也非 >=400 的通用失败码），且同层 msg/message 明显是失败措辞（含
+    Invalid/error/非法/失败/参数错误 等）时，升级为 failure，避免把失败结果固化成正常流预期。
+    成功值（0/2xx/true/成功）短路返回 success，不受 msg 影响；不传 container 时行为与旧版
+    完全一致（纯按码值判定），保证既有调用零变化。
+    """
+    if isinstance(value, bool):
+        return "success" if value else "failure"
+    if isinstance(value, (int, float)):
+        n = int(value)
+        if n == 0 or 200 <= n < 300:
+            return "success"
+        if n >= 400:
+            return "failure"
+        verdict = "unknown"
+    elif isinstance(value, str):
+        s = value.strip()
+        if s.lower() in {"0", "200", "00000", "000000", "0000", "success",
+                         "ok", "true", "成功"}:
+            return "success"
+        if s.lstrip("-").isdigit():
+            return _classify_biz_code(int(s), container)
+        verdict = "unknown"
+    else:
+        verdict = "unknown"
+    if verdict == "unknown" and _biz_msg_indicates_failure(container):
+        return "failure"
+    return verdict
+
+
+def _biz_code_expectation(actual: Any, success_samples: List[Any], container: Any = None) -> tuple:
+    """正常流用例的业务码预期，返回 (expected, 需人工确认的告警或 None)。"""
+    kind = _classify_biz_code(actual, container)
+    if kind == "success":
+        return actual, None
+    if kind == "failure":
+        for v in success_samples or []:
+            if _classify_biz_code(v) == "success":
+                return v, (f"探测到的业务码 {actual!r} 是失败态（HTTP 200 但业务未成功），"
+                           f"已改用同批次探测到的成功码 {v!r} 作为预期；"
+                           f"若该接口有前置状态依赖，请调整请求参数或配成项目「前置用例」")
+        return _BIZ_FAIL_FALLBACK, (
+            f"探测到的业务码 {actual!r} 是失败态（HTTP 200 但业务未成功），"
+            f"预期按约定成功码 {_BIZ_FAIL_FALLBACK} 生成；若该接口有前置状态依赖"
+            f"（例如必须先点赞才能取消点赞），请调整请求参数或把它配成项目「前置用例」，"
+            f"否则该用例会失败"
+        )
+    return actual, f"业务码 {actual!r} 的成功/失败语义无法判定，请人工核对预期值"
+
+
+def enforce_biz_code_assertion(
+    case: Dict,
+    real_json: Any,
+    is_normal: bool,
+    success_samples: Optional[List[Any]] = None,
+    warnings_out: Optional[List[str]] = None,
+) -> bool:
+    """保证用例真的校验业务码：缺断言就补，正常流预期不可信就纠正。返回是否有改动。
+
+    正常流：expected 用探测到的成功码；探测到失败态时绝不固化失败码。
+    异常流：探测用的是正常流参数，拿到的码不能当异常流预期——LLM 已写好的失败码
+            断言原样保留，没写则只补 exists（校验统一响应体形态）。
+    """
+    code_path = _find_biz_code_path(real_json)
+    if not code_path:
+        return False
+    assertions = list(case.get("assertions") or [])
+    idx = next((i for i, a in enumerate(assertions) if isinstance(a, dict)
+                and a.get("type") == "json_path" and a.get("path") == code_path), None)
+
+    if not is_normal:
+        if idx is not None:
+            return False
+        assertions.append({"type": "json_path", "path": code_path,
+                           "expected": None, "match_type": "exists"})
+        case["assertions"] = assertions
+        return True
+
+    actual = _json_path_get(real_json, code_path, None)
+    expected, warn = _biz_code_expectation(actual, success_samples or [], real_json)
+    if warn:
+        case["_biz_warning"] = warn
+        if warnings_out is not None:
+            warnings_out.append(f"{case.get('name') or case.get('path') or '用例'}：{warn}")
+    old = assertions[idx] if idx is not None else None
+    new_assertion = {"type": "json_path", "path": code_path,
+                     "expected": expected, "match_type": "equals"}
+    if old is None:
+        # 约定 status_code 排第一，业务码紧随其后
+        insert_at = 1 if assertions and (assertions[0] or {}).get("type") == "status_code" else 0
+        assertions.insert(insert_at, new_assertion)
+        case["assertions"] = assertions
+        return True
+    if old.get("expected") == expected and old.get("match_type", "equals") == "equals":
+        return False
+    assertions[idx] = new_assertion
+    case["assertions"] = assertions
+    return True
+
+
+def degrade_assertions_without_probe(assertions: List[Dict]) -> List[Dict]:
+    """探测拿不到 JSON 时的断言处理：无法验证路径存在性，所以
+    统一响应体的包装字段（业务码/提示语）降级为 exists 保留，
+    深层业务字段（$.data.xxx）删掉——留着会因结构未知而误报。
+    之前是整段丢弃 json_path，导致用例只剩状态码断言而假通过。
+    """
+    kept: List[Dict] = []
+    for a in assertions or []:
+        if not isinstance(a, dict):
+            continue
+        atype = a.get("type")
+        if atype != "json_path":
+            kept.append(a)
+            continue
+        leaf = _leaf_key(a.get("path", "")).lower()
+        if leaf in _BIZ_CODE_KEYS or leaf in _BIZ_FLAG_KEYS or leaf in _BIZ_MSG_KEYS:
+            kept.append({**a, "match_type": "exists", "expected": None})
+    return kept
+
+
+def stable_json_paths(json_paths: List[Dict], limit: int = 3) -> List[Dict]:
+    """自动补全断言用的候选：跳过易变字段，业务码字段优先，其余保持原顺序。"""
+    code_like, others = [], []
+    for jp in json_paths or []:
+        val = jp.get("value")
+        if val is None or isinstance(val, (dict, list)):
+            continue
+        leaf = _leaf_key(jp.get("path", "")).lower()
+        if leaf in _VOLATILE_KEYS or _is_volatile_path(jp.get("path", "")):
+            continue
+        (code_like if leaf in _BIZ_CODE_KEYS or leaf in _BIZ_FLAG_KEYS else others).append(jp)
+    return (code_like + others)[:limit]
+
+
 class ApiCaseGenerator:
 
     # ─── URL 解析 ────────────────────────────────────────────────────────────
@@ -77,7 +347,7 @@ class ApiCaseGenerator:
     # ─── Curl 解析 ───────────────────────────────────────────────────────────
 
     def _parse_curl_input(self, content: str) -> Optional[Dict]:
-        """解析 curl 命令，提取 method / url / headers / body。
+        """解析 curl 命令 / curl 片段，提取 method / url / headers / body。
 
         支持格式：
         - curl 'http://...'  /  curl "http://..."
@@ -86,52 +356,122 @@ class ApiCaseGenerator:
         - 反引号包裹 URL
         - 多行续行符 \\ 和 ^
         - URL 不在第一位（前面有 -H 等参数）
+        - 「只贴一段请求头」的 curl 片段（自然语言描述框）：无 curl 前缀，含 -H/-b 即可识别；
+          无绝对 URL 时，用相对路径 token + Origin/Referer 头推断域名补全成绝对 URL。
         """
         stripped = content.strip()
-        # 必须是 curl 命令开头
-        if not re.match(r'^curl\s+', stripped, re.IGNORECASE):
+
+        # ── 识别 curl：既支持标准 `curl ...` 开头，也支持「只贴了一段请求头」的 curl 片段
+        #    （自然语言描述框里直接粘 -H / -b 行的场景）。判定信号是出现带引号（或裸值）的
+        #    -H/--header、-b/--cookie，或 -X/--request、--data/-d 等 curl 选项；普通自然语言
+        #    描述（不含这些带引号选项）不会被误判成 curl。
+        has_curl_kw = re.match(r'^curl\s+', stripped, re.IGNORECASE) is not None
+        looks_like_curl_frag = bool(
+            re.search(r"(?:^|\s)(?:-H|--header)\s+[\"'`$]", stripped)
+            or re.search(r"(?:^|\s)(?:-b|--cookie)\s+[\"'`$]", stripped)
+            or re.search(r"(?:^|\s)(?:-X|--request)\s+\w", stripped)
+            or re.search(r"(?:^|\s)(?:--data(?:-binary|-raw)?|-d)\s+[\"'`$]", stripped)
+        )
+        if not (has_curl_kw or looks_like_curl_frag):
             return None
 
         # 移除续行符（\ 和 ^）
         clean = re.sub(r'\\\s*\n\s*', ' ', stripped)
         clean = re.sub(r'\^\s*\n\s*', ' ', clean)
 
-        # ── 提取 URL：找最后一个 http(s):// 开头的参数 ──
-        # 通用匹配：在引号内或裸露的 http(s):// 链接
-        url_match = re.findall(
-            r"""(?:["'`])(https?://[^"'\s`]+?)(?:["'`])"""  # "url" 或 'url' 或 `url`
-            r"""|(?:["'`])(https?://[^"'\s`]+)$"""            # "url" 在末尾
-            r"""|(?<=\s)(https?://[^\s"']+)(?:\s|$)""",      # 裸露 url
-            clean
-        )
-        url_str = None
-        for t in url_match:
-            for candidate in t:
-                if candidate and candidate.startswith(('http://', 'https://')):
-                    url_str = candidate.rstrip('"\'`')  # 去掉末尾引号
-                    break
-        if not url_str:
-            return None
-
-        # 解析 URL
-        try:
-            parsed = urlparse(url_str.rstrip('/\\'))
-        except Exception:
-            return None
-
-        # ── 提取方法 ──
-        method_match = re.search(r'-X\s+(\w+)', clean, re.IGNORECASE)
-        # 有 body 时默认 POST，否则 GET
-        method = method_match.group(1).upper() if method_match else \
-                 ("POST" if "--data" in clean or "--data-binary" in clean or "--data-raw" in clean else "GET")
-
         # ── 提取 headers ──
         headers = {}
         for m in re.finditer(r"-H\s+(?:\"([^\"]*)\"|'([^']*)'|(\S+))", clean):
             hv = m.group(1) or m.group(2) or m.group(3)
-            if ":" in hv:
+            if hv and ":" in hv:
                 k, v = hv.split(":", 1)
                 headers[k.strip()] = v.strip()
+
+        # ── 提取 cookie：curl 的 -b / --cookie 等价于发送 Cookie 请求头 ──
+        # 之前只解析 -H，导致用 -b 传 cookie 的 curl 生成的用例丢失 Cookie（鉴权 / WAF 必挂）。
+        # 前导 (?<=\s)|^ 边界保证不会误匹配 --data-binary 中 "-binary" 的那个 -b。
+        cookie_match = re.search(
+            r"(?:(?<=\s)|^)(?:-b|--cookie)(?:\s+|=(?:\s+)?)"
+            r"(?:\$'([^']*)'|\"([^\"]*)\"|'([^']*)'|(\S+))",
+            clean,
+        )
+        if cookie_match:
+            cookie_val = (cookie_match.group(1) or cookie_match.group(2)
+                          or cookie_match.group(3) or cookie_match.group(4) or "").strip()
+            # @file 形式（Netscape cookie 文件）无法内联为头值，跳过
+            if cookie_val and not cookie_val.startswith("@"):
+                existing = headers.get("Cookie") or headers.get("cookie") or ""
+                headers["Cookie"] = (f"{existing}; {cookie_val}".strip("; ")
+                                     if existing else cookie_val)
+
+        # ── 提取方法 ──
+        # 优先级：-X/--request > 有 body 则 POST > 文字里写的英文方法名 > GET
+        method_match = re.search(r'(?:^|\s)(?:-X|--request)\s+(\w+)', clean, re.IGNORECASE)
+        if method_match:
+            method = method_match.group(1).upper()
+        elif '--data' in clean or re.search(r"(?:^|\s)-d\s", clean):
+            method = "POST"
+        else:
+            # 自然语言片段可能用文字写了方法（如「post请求」「POST」）；
+            # (?<![A-Za-z])..(?![A-Za-z]) 让方法名紧邻中文也能命中。
+            m2 = re.search(
+                r'(?<![A-Za-z])(post|put|delete|patch|get|head|options)(?![A-Za-z])',
+                clean, re.IGNORECASE,
+            )
+            method = m2.group(1).upper() if m2 else "GET"
+
+        # ── 去掉「选项 + 其取值」后的文本：用于定位接口 URL / 相对路径，
+        #    避免把 Origin / Referer 头里的绝对地址误当成请求 URL（它们在 -H 值里，会被剥掉）。
+        path_hay = re.sub(
+            r"(?:^|\s)(?:-H|--header|-b|--cookie|-X|--request|--data-binary|--data-raw|--data|-d)\s+"
+            r"(?:\$'[^']*'|\"[^\"]*\"|'[^']*'|[^\s]+)",
+            ' ', clean,
+        )
+
+        def _first_abs_url(text: str):
+            for m in re.finditer(
+                r'''(?:(["'`])(https?://[^"'\s`]+)\1)|(?<=\s)(https?://[^\s"']+)(?=\s|$)''',
+                text,
+            ):
+                u = m.group(2) or m.group(3)
+                if u and u.lower().startswith(('http://', 'https://')):
+                    return u.rstrip('"\'`)')
+            return None
+
+        # ── 提取 URL ──
+        # 1) 命令参数位置的绝对 URL（优先从剥离选项值后的文本找，避开 Origin 头）
+        url_str = _first_abs_url(path_hay) or _first_abs_url(clean)
+
+        if url_str:
+            try:
+                parsed = urlparse(url_str.rstrip('/\\'))
+            except Exception:
+                return None
+        else:
+            # 2) 没有绝对 URL：从剥离选项值后的文本里找相对路径 token，再用 Origin / Referer
+            #    头推断 scheme://host 补全成绝对 URL。两者缺一则无法确定接口，交回上层走文档解析。
+            rel_path = None
+            pm = re.search(
+                r'(/[A-Za-z0-9._\-]+(?:/[A-Za-z0-9._\-]+)*'
+                r'|[A-Za-z0-9._\-]+(?:/[A-Za-z0-9._\-]+)+)',
+                path_hay,
+            )
+            if pm:
+                cand = pm.group(1).strip('.,;\'"`)')
+                if '/' in cand and not cand.lower().startswith(('http', 'www.')):
+                    rel_path = cand if cand.startswith('/') else '/' + cand
+            base = (headers.get("Origin") or headers.get("origin")
+                    or headers.get("Referer") or headers.get("referer") or "")
+            if not (rel_path and base):
+                return None
+            try:
+                bp = urlparse(base)
+                if not (bp.scheme and bp.netloc):
+                    return None
+                url_str = f"{bp.scheme}://{bp.netloc}{rel_path}"
+                parsed = urlparse(url_str)
+            except Exception:
+                return None
 
         # ── 提取 body（-d / --data / --data-raw / --data-binary）──
         body = None
@@ -186,6 +526,68 @@ class ApiCaseGenerator:
             "body_type": body_type,
         }
 
+    # 裸「KEY: value」请求头行的识别：头名只含字母/数字/下划线/连字符（无空格），
+    # 允许值里含冒号（如 Origin 的 URL），容忍行尾续行反斜杠。
+    _HDR_LINE_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_\-]{1,})\s*:\s*(\S.*?)\s*\\?\s*$')
+    # 已知标准 HTTP 头名：用于「无引导行」时判定一段 KEY:value 到底是不是请求头，
+    # 避免把 Swagger/YAML/JSON 文档的 `字段: 值`（type/required/example…）误当成头。
+    _KNOWN_HDR_KEYS = {
+        'content-type', 'content-length', 'user-agent', 'authorization', 'cookie',
+        'accept', 'accept-language', 'accept-encoding', 'origin', 'referer',
+        'token', 'x-request-id', 'x-forwarded-for', 'sec-fetch-mode', 'sec-fetch-site',
+        'sec-fetch-dest', 'sec-ch-ua', 'cache-control',
+    }
+
+    def _extract_header_block(self, content: str) -> Dict[str, str]:
+        """从「裸 KEY: value」请求头块里保守抽取请求头（无 curl -H 前缀、_parse_curl_input
+        不识别时的兜底回填来源）。连接级头由调用方回填时再过滤。
+
+        触发条件（满足其一即认为这段是请求头，避免误吃文档字段）：
+          A) 有「请求头 / header(s)」引导行，其后连续的 KEY: value 行；
+          B) 连续 ≥3 行都形如 `Name: value`，且其中至少一个头名带下划线或属已知 HTTP 头。
+        """
+        if not content:
+            return {}
+        lines = content.splitlines()
+        hdr_re = self._HDR_LINE_RE
+        known = self._KNOWN_HDR_KEYS
+
+        def parse_run(start: int):
+            out, i = {}, start
+            while i < len(lines):
+                m = hdr_re.match(lines[i].strip())
+                if not m:
+                    break
+                out[m.group(1)] = m.group(2).strip()
+                i += 1
+            return out, i
+
+        # ── A) 引导行触发 ──
+        intro_re = re.compile(r'请求头|请求\s*header|headers?\b|header\b', re.IGNORECASE)
+        result: Dict[str, str] = {}
+        for idx, ln in enumerate(lines):
+            s = ln.strip()
+            if not s or hdr_re.match(s):
+                continue
+            if len(s) <= 40 and intro_re.search(s):
+                for k, v in parse_run(idx + 1)[0].items():
+                    result[k] = v
+        if result:
+            return result
+
+        # ── B) 连续头块 + 下划线/已知头信号 ──
+        i = 0
+        while i < len(lines):
+            if not hdr_re.match(lines[i].strip()):
+                i += 1
+                continue
+            blk, end = parse_run(i)
+            if len(blk) >= 3 and any('_' in k or k.lower() in known for k in blk):
+                for k, v in blk.items():
+                    result[k] = v
+            i = max(end, i + 1)
+        return result
+
     def _curl_to_description(self, curl_info: Dict, project_base_url: str) -> str:
         """将 curl 解析结果转为结构化的接口描述。"""
         path = curl_info["path"]
@@ -223,7 +625,7 @@ class ApiCaseGenerator:
         lines += [
             "",
             "要求：",
-            f"1. 正常流用例使用上述 {method} 方法和真实参数值",
+            "1. 正常流用例必须原样携带上述请求 Headers（尤其 Cookie / token / 鉴权头，禁止省略或截断），并使用上述真实参数值与请求方法",
             "2. 生成鉴权失败用例（Headers 中的 token/passport 置空）",
             "3. 生成参数校验和边界值用例",
             "4. 生成 body 字段缺失/格式错误的用例（如有 body）" if body else "",
@@ -242,6 +644,7 @@ class ApiCaseGenerator:
         project: Optional[Dict] = None,
     ) -> List[Dict[str, Any]]:
         content = swagger_text or description or curl_text
+        log_applied_api_skills()
         # ── Curl 优先：粘贴 curl 命令，精确解析 method/url/headers/body ──
         # 支持在任意字段中自动检测 curl（curl_text / description / swagger_text）
         curl_info = self._parse_curl_input(curl_text) if curl_text else None
@@ -250,7 +653,12 @@ class ApiCaseGenerator:
         if not curl_info:
             curl_info = self._parse_curl_input(swagger_text) if swagger_text else None
         is_curl = bool(curl_info)
-        user_intent = self._parse_user_intent(description) if description and not swagger_text else {}
+        # 生成要求（条数 / 场景范围）从用户实际输入的正文里按行剥离后再解析。
+        # 旧实现写死「只有 description 且无 swagger_text 才解析」，导致贴到 Swagger / Curl tab
+        # 时「只生成一条正向」这类指令被完全忽略。改为对最终正文统一剥离：只保留要求句，
+        # 排除命令 / curl / JSON / URL 行，避免把接口文档自身的技术内容误读成用户要求。
+        _instruction = self._split_instruction(content)
+        user_intent = self._parse_user_intent(_instruction) if _instruction else {}
         if progress_cb:
             await progress_cb(10, "分析接口文档...")
 
@@ -343,10 +751,55 @@ class ApiCaseGenerator:
             c.setdefault("assertions", [{"type": "status_code", "expected": 200}])
             c.setdefault("enabled", True)
 
-        # Step 4: 校验并修正断言（用真实响应数据对齐 json_path）
+        # ── 纯文档 / 自然语言输入：若正文粘了一段「裸 KEY: value 请求头」块（无 curl -H 前缀，
+        #    故 _parse_curl_input 不识别、没有 _probe_hint 可逐条回填），这里做确定性回填，
+        #    避免 LLM 把 __CXY_* / Cookie / Authorization 等长头丢掉。curl / URL 输入已在
+        #    _generate_single_case 逐条回填，跳过以免重复。放在断言校验之前，让探测请求也带头。──
+        if not is_curl and not url_info:
+            _hdr_block = self._extract_header_block(content)
+            if _hdr_block:
+                _CONN_LEVEL = ('host', 'connection', 'content-length', 'proxy-connection',
+                               'transfer-encoding', 'accept-encoding')
+                _AUTHISH = ('cookie', 'authorization', 'token')
+                _backfill = {k: v for k, v in _hdr_block.items()
+                             if k.lower() not in _CONN_LEVEL}
+                for c in all_cases:
+                    _scenario = c.get("scenario", "")
+                    _is_auth_fail = ("鉴权" in _scenario or "auth" in _scenario.lower())
+                    _inject = {k: v for k, v in _backfill.items()
+                               if not (_is_auth_fail and any(a in k.lower() for a in _AUTHISH))}
+                    if _inject:
+                        c["headers"] = {**(c.get("headers") or {}), **_inject}
+                logger.info(
+                    f"Backfilled {len(_backfill)} headers from raw header block "
+                    f"into {len(all_cases)} cases"
+                )
+
+        # Step 4: 校验并修正断言（用真实响应数据对齐 json_path 与业务码）
         if progress_cb:
             await progress_cb(85, "校验断言路径...")
-        all_cases = await self._correct_assertions(all_cases, base_url, combined_headers)
+        probe_map, success_samples = self._collect_probe_context(groups)
+        assertion_warnings: List[str] = []
+        all_cases = await self._correct_assertions(
+            all_cases, base_url, combined_headers,
+            probe_map=probe_map, success_samples=success_samples,
+            warnings_out=assertion_warnings,
+        )
+        # 「HTTP 200 + 业务码失败」这类探测结果必须留在用例描述里：
+        # 否则用户只看到用例通过，误以为业务码没问题（实际是前置状态未满足）
+        warned_count = 0
+        for c in all_cases:
+            note = c.pop("_biz_warning", None)
+            if not note:
+                continue
+            warned_count += 1
+            base_desc = (c.get("description") or "").strip()
+            c["description"] = f"{base_desc} 【需人工确认】{note}".strip()
+        if warned_count and progress_cb:
+            await progress_cb(
+                86,
+                f"{warned_count} 条用例探测到业务码为失败态，已按成功码生成断言并在描述中标注",
+            )
 
         # Step 4.5: ReAct 自检循环 — 执行正常流用例并让 AI 修正不可行的用例
         if progress_cb:
@@ -385,7 +838,12 @@ class ApiCaseGenerator:
             f"文档内容：\n{content[:3000]}"
         )
         try:
-            raw = await self._call_api(get_system("api_case_gen.yaml", "extract_groups"), prompt)
+            # 注入「接口文档 → 模块分组」阶段启用技能的方法论（无技能时为空，行为不变）
+            raw = await self._call_api(
+                inject_api_methodology(
+                    get_system("api_case_gen.yaml", "extract_groups"), "api_scope"),
+                prompt,
+            )
             data = self._extract_json(raw)
             if isinstance(data, list) and data:
                 # ── 校验：模块名必须在文档内容中出现 ──
@@ -472,14 +930,22 @@ class ApiCaseGenerator:
         params: Dict,
         headers: Dict,
         body: Optional[Dict] = None,
+        body_type: str = "json",
     ) -> Optional[Dict]:
         """向目标接口发出真实 HTTP 请求，返回响应摘要。"""
         import httpx
         url = base_url.rstrip("/") + path
         try:
             req_kwargs: dict = {"headers": headers or {}, "params": params or {}}
-            if method in ("POST", "PUT", "PATCH") and body:
-                req_kwargs["json"] = body
+            if method in ("POST", "PUT", "PATCH") and body is not None:
+                # 用 `is not None`：显式配的空对象 body {} 也要真发出去，
+                # 否则探测带着 content-type: json 却发空 body，后端报「参数非法」，
+                # 断言会被误导成失败态（与执行器 skills/api_executor.py 同口径）。
+                # form 接口用 json 发会直接 400，探测就拿到错误页，断言会被误删
+                if str(body_type or "json").lower() == "form" and isinstance(body, dict):
+                    req_kwargs["data"] = body
+                else:
+                    req_kwargs["json"] = body
             async with httpx.AsyncClient(verify=False, timeout=10) as client:
                 resp = await client.request(method, url, **req_kwargs)
             status = resp.status_code
@@ -591,7 +1057,9 @@ class ApiCaseGenerator:
         try:
             from tools.llm_client import call_llm
             raw = await call_llm(
-                "Output a JSON array of Chinese test scenario names only. No explanation.",
+                inject_api_methodology(
+                    "Output a JSON array of Chinese test scenario names only. No explanation.",
+                    "api_scene_planning"),
                 prompt,
                 max_tokens=900,
                 timeout_secs=30,
@@ -704,8 +1172,13 @@ class ApiCaseGenerator:
                     val = str(v)
                 param_parts.append(f"{k}={val}")
             params_line = ", ".join(param_parts)
+        elif "_probe_hint" in group:
+            # curl / URL 结构化输入：query 参数以解析结果为准，为空就是真的没有 query。
+            # 绝不能走下面的正则兼底——那会把描述里「请求 Headers」段的头名（Origin、__cxy_xxx_ 等）
+            # 用 `- (\w+):` 误当成参数，塞进 Query Params 污染请求。
+            params_line = ""
         else:
-            # 非 URL 输入，只有参数名
+            # 纯文档输入（_extract_groups 出来的），从 endpoints 正则抓参数名
             import re as _re
             endpoints_str = str(endpoints)
             keys = _re.findall(r'- (\w+):', endpoints_str[:500])
@@ -728,6 +1201,13 @@ class ApiCaseGenerator:
                                              'connection', 'content-length', 'cache-control',
                                              'content-type')}
         headers_desc = "Headers: " + json.dumps(biz_headers, ensure_ascii=False) if biz_headers else ""
+        # 回填用头集合：只剔连接级/由 httpx 自管的头，保留 User-Agent / accept / content-type /
+        # sec-* / origin / cookie 等「让请求像真浏览器」的头。实测 httpx 带 Chrome UA→200、
+        # 用默认 UA=python-httpx→被阿里云 WAF 的 http_bot_simple 判机器人 403，所以 UA 必须带给用例。
+        _CONN_LEVEL = ('host', 'connection', 'content-length', 'proxy-connection',
+                       'transfer-encoding', 'accept-encoding')
+        backfill_headers = {k: v for k, v in hint_headers.items()
+                            if k.lower() not in _CONN_LEVEL}
 
         # ── 将预探测结果注入 prompt，让 LLM 基于真实响应生成断言 ──
         probe = group.get("_probe")
@@ -750,12 +1230,17 @@ class ApiCaseGenerator:
         info_lines.append(
             "Rules: name=中文(接口功能-场景), all params required, "
             "use exact param values above, auth failure params set to empty string, "
-            "include the request body for POST/PUT/PATCH requests."
+            "include the request body for POST/PUT/PATCH requests, "
+            "assertions must include the business code field of the unified response "
+            "body (e.g. $.code / $.success) because HTTP 200 does not mean business success, "
+            "never assert volatile fields (reqId/traceId/timestamp/token) with equals."
         )
         prompt_parts.append("\n".join(info_lines))
         prompt = "\n".join(prompt_parts)
         try:
-            raw = await self._call_api(_get_system_prompt(), prompt)
+            # 注入「场景 → 具体用例与断言」阶段启用技能的方法论（api-call-generator 等）
+            raw = await self._call_api(
+                inject_api_methodology(_get_system_prompt(), "api_case_design"), prompt)
             # 优先解析为单个对象，其次尝试取数组第一条
             case = self._extract_json_obj(raw)
             if not case:
@@ -782,6 +1267,17 @@ class ApiCaseGenerator:
                     case["body"] = real_body
                     if not case.get("body_type"):
                         case["body_type"] = real_body_type
+                # ── 确定性回填真实请求头：不依赖 LLM 复述 ──
+                # 浏览器身份头（尤其 User-Agent）所有场景都补：LLM 常把它丢掉，导致 httpx 用默认
+                # UA=python-httpx 发出，被 WAF 的 http_bot_simple 判成机器人 403（实测带 Chrome UA 即 200）。
+                # 鉴权类头（Cookie / token / authorization）只在非鉴权失败场景补——鉴权失败用例本就
+                # 要在缺鉴权信息下验证失败，强行补会让它测不到失败分支。curl 真值覆盖 LLM 截断值。
+                _AUTHISH = ('cookie', 'authorization', 'token')
+                _is_auth_fail = ("鉴权" in scenario or "auth" in scenario.lower())
+                _inject = {k: v for k, v in backfill_headers.items()
+                           if not (_is_auth_fail and any(a in k.lower() for a in _AUTHISH))}
+                if _inject:
+                    case["headers"] = {**(case.get("headers") or {}), **_inject}
                 if case.get("path"):
                     return case
             logger.warning(f"Single case parse failed for '{name}/{scenario}', raw[:200]: {raw[:200]}")
@@ -815,25 +1311,92 @@ class ApiCaseGenerator:
 
         body_preview = ""  # 不再包含完整响应体，避免 reasoner 模型思考量爆炸
 
+        # 探测响应自己就是业务失败态时必须说清楚：否则下面那句
+        # “expected 必须与真实响应完全一致”会逼着模型把 502 写成正常流预期。
+        caveat = ""
+        code_path = _find_biz_code_path(json_body)
+        if code_path:
+            val = _json_path_get(json_body, code_path, None)
+            kind = _classify_biz_code(val, json_body)
+            if kind == "failure":
+                caveat = (
+                    f"\n【重要】上述响应只是接口当前返回的真实结果，其业务码 {code_path}={val!r} 是失败态，"
+                    f"说明探测用的参数/前置状态并未走通业务（例如取消点赞前未点赞）。"
+                    f"正常流用例请断言业务成功码（未知则用 0），绝不要把 {val!r} 写成正常流预期；"
+                    f"只有验证该失败分支的用例才可以断言 {val!r}。\n"
+                )
+            elif kind == "unknown":
+                caveat = (
+                    f"\n【注意】业务码 {code_path}={val!r} 的成功/失败语义无法判定，"
+                    f"正常流用例仍必须断言该字段。\n"
+                )
+
         return (
-            f"\n\n【真实接口正常流响应（HTTP {status}）】\n"
+            f"\n\n【真实接口响应（HTTP {status}）】\n"
             f"响应 JSON 字段路径及示例值：\n"
             + "\n".join(path_lines)
+            + caveat
             + body_preview
             + "\n\n断言要求：\n"
             "- 正常流用例的 assertions 必须包含至少2条 json_path 断言\n"
             "- json_path 的 path 字段必须从上方列出的真实字段路径中选取\n"
             "- json_path 的 expected 值必须与上方真实响应中的对应值完全一致\n"
             "- 对关键业务字段（如 code、status、success 等）必须断言\n"
+            "- 必须断言统一响应体的业务码字段（如 $.code）：HTTP 200 不代表业务成功\n"
+            "- reqId / traceId / timestamp / token 等每次请求都变的字段禁止做 equals 断言\n"
         )
+
+    # 只有「整行以命令 / curl 选项 / JSON / 请求头字段」形态开头时才算技术行并排除。
+    # 关键纠偏：绝不能因为一行里「含有」http:// 或引号就整行丢弃——用户常把接口 URL 写在
+    # 自然语言要求句里（如「接口 https://.../test 只生成一条正向用例」），旧的真值式过滤会把
+    # 条数指令连带丢掉 → user_intent 为空 → 回落到 _analyze_scenes 的 AI 全套场景（正是这次
+    # 「说了只生成一条却出 5 条」的根因）。改成只按「行首形态」判定技术行。
+    _TECH_LINE_PREFIX = re.compile(
+        r'''^(?:curl\b'''
+        r'''|-H\b|-b\b|-X\b|-d\b|--(?:data|header|cookie|request|url)\b'''
+        r'''|[\{\}\[\]]|\$\S|["']'''
+        r'''|[A-Za-z_][A-Za-z0-9_\-]{1,}\s*:)''',
+        re.IGNORECASE,
+    )
+
+    def _split_instruction(self, text: str) -> str:
+        """从混合输入里剥离出「生成要求」句（条数 / 场景范围），供 _parse_user_intent 使用。
+
+        只保留同时命中「生成 / 限制动词 + 用例·case·场景·条」的行；仅当整行以命令 / curl 选项 /
+        JSON / 请求头字段形态开头时才当技术行排除（含 URL 的自然语言要求句仍保留）。这样既能把
+        接口文档 / curl 自身内容（天然带「鉴权 / 异常 / 错误」等词）挡在外面，又不会误删写在同一
+        句里的条数指令。无要求行时返回空串，调用方据此保持默认全量生成（零行为变化）。
+        """
+        if not text:
+            return ""
+        import re
+        req_pat = re.compile(
+            r'(?:生成|只要|只做|只出|只写|创建|产出|需要|想要|生产)'
+            r'[^。;\n]{0,20}?(?:用例|case|场景|接口|条)',
+            re.IGNORECASE,
+        )
+        neg_pat = re.compile(
+            r'(?:不要|不用|不需|排除|去掉|别生成|别做)[^。;\n]{0,12}?(?:用例|场景|鉴权|异常|边界|负向)',
+            re.IGNORECASE,
+        )
+        kept = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if self._TECH_LINE_PREFIX.match(line):
+                continue
+            if req_pat.search(line) or neg_pat.search(line):
+                kept.append(line)
+        return "\n".join(kept)
 
     def _parse_user_intent(self, description: str) -> dict:
         """从用户自然语言描述里解析生成意图。
         返回 {"count": int|None, "scenes": list|None}
         例：
-          "生成一条正向用例" → {"count": 1, "scenes": ["正向"]}
+          "生成一条正向用例" → {"count": 1, "scenes": ["正常流用例"]}
           "生成3条用例"      → {"count": 3, "scenes": None}
-          "只要正向和边界值" → {"count": None, "scenes": ["正向", "边界值"]}
+          "只要正向和边界值" → {"count": None, "scenes": ["正常流用例", "边界值用例"]}
           "生成完整用例"     → {}
         """
         import re
@@ -849,13 +1412,16 @@ class ApiCaseGenerator:
             result["count"] = int(raw) if raw.isdigit() else CN_NUM.get(raw, 1)
 
         # ── 解析场景 ──────────────────────────────────────────────────────────
+        # 注意：正常流标签必须显式含「正常」二字——下游 _correct_group/_correct_assertions
+        # 与 POST body 回填都用正则「正常|normal|happy|success」判定正常流，标签对不上会把
+        # 正向用例误判成异常流，导致 json_path 断言整段被丢弃（历史上「正向流用例」即此坑）。
         scene_map = {
             # 正向/正常流
-            "正向": "正向流用例",
-            "正常": "正向流用例",
-            "正常流": "正向流用例",
-            "主流程": "正向流用例",
-            "happy path": "正向流用例",
+            "正向": "正常流用例",
+            "正常": "正常流用例",
+            "正常流": "正常流用例",
+            "主流程": "正常流用例",
+            "happy path": "正常流用例",
             # 异常/负向
             "异常": "异常场景用例",
             "负向": "异常场景用例",
@@ -908,11 +1474,17 @@ class ApiCaseGenerator:
         cases: List[Dict],
         base_url: str,
         headers: Dict,
+        probe_map: Optional[Dict] = None,
+        success_samples: Optional[List[Any]] = None,
+        warnings_out: Optional[List[str]] = None,
     ) -> List[Dict]:
         """
         校验并修正每条用例的断言：
         - 对正常流用例：用真实响应重新校验 json_path 断言，删除无效路径，补全缺失的关键字段断言
-        - 对异常流用例：保留 status_code / response_time，移除 json_path（异常响应结构不固定）
+        - 对异常流用例：保留 status_code / response_time 与统一响应体字段，移除深层 json_path
+        - 无论正常流还是异常流：只要响应体有业务码字段就必须断言（HTTP 200 不代表业务成功）
+
+        probe_map: Step2 预探测结果 {(method, path): probe}，优先复用，避免二次探测拿到不一样的响应。
         """
         # 按 (method, path) 分组
         path_map: Dict[tuple, List[Dict]] = {}
@@ -921,11 +1493,17 @@ class ApiCaseGenerator:
             path_map.setdefault(key, []).append(c)
 
         sem = asyncio.Semaphore(3)
+        probe_map = probe_map or {}
 
         async def correct_one(method_path, group_cases):
             method, path = method_path
             async with sem:
-                await self._correct_group(base_url, method, path, group_cases, headers)
+                await self._correct_group(
+                    base_url, method, path, group_cases, headers,
+                    cached_probe=probe_map.get((method, path)),
+                    success_samples=success_samples,
+                    warnings_out=warnings_out,
+                )
 
         await asyncio.gather(*[
             correct_one(mp, gc) for mp, gc in path_map.items()
@@ -940,6 +1518,9 @@ class ApiCaseGenerator:
         path: str,
         group_cases: List[Dict],
         headers: Dict,
+        cached_probe: Optional[Dict] = None,
+        success_samples: Optional[List[Any]] = None,
+        warnings_out: Optional[List[str]] = None,
     ) -> None:
         """对单个 (method, path) 下的所有用例修正断言。"""
         # 找正常流用例（用它的 params/body 来探测真实响应）
@@ -949,21 +1530,25 @@ class ApiCaseGenerator:
             group_cases[0],
         )
 
-        probe = await self._probe_endpoint(
-            base_url, path, method,
-            normal_case.get("params") or {},
-            headers,
-            normal_case.get("body") if method in ("POST", "PUT", "PATCH") else None,
-        )
+        # 探测请求头必须与执行器一致：项目头 + 用例头（用例头优先）。
+        # 之前只带项目头，需要 Cookie 或被 WAF 保护的接口会被拦成错误页，
+        # 于是把 LLM 依据 Step2 探测写对的 json_path 断言整段删掉，用例只剩状态码。
+        probe_headers = {**headers, **(normal_case.get("headers") or {})}
+        probe = cached_probe if (cached_probe and cached_probe.get("json")) else None
+        if probe is None:
+            probe = await self._probe_endpoint(
+                base_url, path, method,
+                normal_case.get("params") or {},
+                probe_headers,
+                normal_case.get("body") if method in ("POST", "PUT", "PATCH") else None,
+                body_type=normal_case.get("body_type") or "json",
+            )
 
         if not probe or not probe.get("json"):
-            # 探测失败：只保留 status_code / response_time，移除不可验证的 json_path
+            # 探测不可用：包装字段降级为 exists，深层字段丢弃
             for c in group_cases:
-                c["assertions"] = [
-                    a for a in (c.get("assertions") or [])
-                    if a.get("type") in ("status_code", "response_time")
-                ]
-            logger.info(f"Probe failed for {method} {path}, stripped json_path assertions")
+                c["assertions"] = degrade_assertions_without_probe(c.get("assertions") or [])
+            logger.info(f"Probe failed for {method} {path}, json_path assertions degraded to exists")
             return
 
         real_json = probe["json"]
@@ -994,9 +1579,10 @@ class ApiCaseGenerator:
 
                 elif atype == "json_path":
                     if not is_normal:
-                        # 异常流：仅保留通用错误字段（code/msg/message/error）的断言
-                        _common_err_fields = ('$.code', '$.msg', '$.message', '$.error', '$.status', '$.success')
-                        if a["path"] in _common_err_fields:
+                        # 异常流：仅保留统一响应体的包装字段（业务码/提示语）断言
+                        leaf = _leaf_key(a.get("path", "")).lower()
+                        if (leaf in _BIZ_CODE_KEYS or leaf in _BIZ_FLAG_KEYS
+                                or leaf in _BIZ_MSG_KEYS):
                             new_assertions.append(a)
                         continue
                     # 校验路径是否在真实响应中存在
@@ -1006,6 +1592,17 @@ class ApiCaseGenerator:
                             f"  Drop invalid json_path '{a['path']}' "
                             f"for {method} {path} (not in real response)"
                         )
+                        continue
+                    # 易变字段（reqId/timestamp/token）不能固化成 equals 固定值，
+                    # 否则下次执行必失败，产生与缺陷无关的噪声
+                    if _is_volatile_path(a["path"]):
+                        new_assertions.append({
+                            "type": "json_path",
+                            "path": a["path"],
+                            "expected": None,
+                            "match_type": "exists",
+                        })
+                        has_valid_jsonpath = True
                         continue
                     # 路径有效：用真实值覆盖 expected
                     new_assertions.append({
@@ -1019,7 +1616,7 @@ class ApiCaseGenerator:
             # 正常流且没有有效 json_path → 从真实响应自动补全
             if is_normal and not has_valid_jsonpath and json_paths:
                 added = 0
-                for jp in json_paths:
+                for jp in stable_json_paths(json_paths, limit=3):
                     val = jp.get("value")
                     # 只取叶子节点（非 dict/list）且值不为 None
                     if val is None or isinstance(val, (dict, list)):
@@ -1040,6 +1637,37 @@ class ApiCaseGenerator:
                     )
 
             case["assertions"] = new_assertions
+
+            # 业务码兜底校验：LLM 漏写、或探测本身就是业务失败态，都在这里纠正
+            enforce_biz_code_assertion(
+                case, real_json, is_normal, success_samples, warnings_out)
+
+    def _collect_probe_context(self, groups: List[Dict]) -> tuple:
+        """把 Step2 预探测结果按 (method, path) 索引，供断言修正复用；
+        同时收集探测样本里语义为成功的业务码，作为正常流预期的判定依据。"""
+        probe_map: Dict[tuple, Dict] = {}
+        success_samples: List[Any] = []
+        for g in groups:
+            probe = g.get("_probe")
+            if not probe:
+                continue
+            hint = g.get("_probe_hint") or {}
+            keys = []
+            if hint.get("path"):
+                keys.append(((hint.get("method") or "GET").upper(), hint["path"]))
+            else:
+                # 文档输入没有 probe_hint，路径要从探测候选里取
+                for cand in self._extract_probe_candidates(g):
+                    keys.append((cand["method"].upper(), cand["path"]))
+            for method, raw_path in keys:
+                norm = (raw_path or "/").split("?")[0].rstrip("/") or "/"
+                probe_map.setdefault((method, norm), probe)
+            cp = _find_biz_code_path(probe.get("json"))
+            if cp:
+                val = _json_path_get(probe.get("json"), cp, None)
+                if _classify_biz_code(val) == "success" and val not in success_samples:
+                    success_samples.append(val)
+        return probe_map, success_samples
 
     # ─── ReAct 自检循环 ───────────────────────────────────────────────────────
 
@@ -1144,7 +1772,7 @@ class ApiCaseGenerator:
                     method, url,
                     headers=req_headers,
                     params=params,
-                    json=body if body else None,
+                    json=body if body is not None else None,
                 )
             actual_status = resp.status_code
             try:
@@ -1187,8 +1815,24 @@ class ApiCaseGenerator:
 
         needs_fix = needs_fix or json_path_issues
 
+        # ── 业务码检查：HTTP 2xx 不代表业务成功（统一响应体的 code 才是真相）──
+        # 典型场景：取消点赞前未点赞 → {"code":502,"msg":"你还没有点赞呢"} + HTTP 200。
+        # 触发修正只为了改请求参数（如把 action 改成满足前置状态的值），
+        # 不允许把断言预期改成失败值（见 _preserve_biz_code_assertion）。
+        if isinstance(actual_body, dict):
+            code_path = _find_biz_code_path(actual_body)
+            if code_path:
+                biz_val = _json_path_get(actual_body, code_path, None)
+                if _classify_biz_code(biz_val, actual_body) == "failure":
+                    biz_fail_msg = (actual_body.get("msg") or actual_body.get("message") or "")
+                    logger.info(
+                        f"[self_correct] 业务码 {code_path}={biz_val!r} 为失败态 "
+                        f"({biz_fail_msg}) for {method} {path}"
+                    )
+                    needs_fix = True
+
         if not needs_fix:
-            # 状态码 + json_path 都符合预期，不需要修正
+            # 状态码 + json_path + 业务码都符合预期，不需要修正
             return case
 
         # ── 调用 AI 修正 ──────────────────────────────────────────────────────
@@ -1207,16 +1851,24 @@ class ApiCaseGenerator:
             f"1. 若响应体包含字段说明，据此修正 body / params 的字段名和类型\n"
             f"2. 若真实接口返回 {actual_status} 是正常行为（如登录接口未提供 token 返回 401），"
             f"则修改 assertions 中的 status_code expected 为 {actual_status}\n"
-            f"3. 保持用例其他字段不变"
+            f"3. 保持用例其他字段不变\n"
+            f"4. 若 HTTP 是 2xx 但响应体业务码（code/errCode 等）是失败态，"
+            f"说明请求参数或前置状态不满足（例如取消点赞前必须先点赞）："
+            f"请据此修正 body / params，而不是修改断言去迁就失败结果\n"
+            f"5. 禁止把业务码断言的 expected 改成失败值"
         )
 
+        before_assertions = dict(case)
         try:
             system = "你是接口测试专家。请根据接口真实响应修正测试用例，只输出 JSON，不要任何解释。"
-            raw = await self._call_api(system, fix_prompt)
+            raw = await self._call_api(
+                inject_api_methodology(system, "api_case_design"), fix_prompt)
             fixed = self._extract_json_obj(raw)
             if fixed and isinstance(fixed, dict) and fixed.get("path"):
                 # 用修正后的用例覆盖原用例（原地修改）
                 case.update(fixed)
+                # AI 只该改请求，不该把业务码预期改成探测到的失败值（那等于把缺陷判成通过）
+                self._preserve_biz_code_assertion(case, before_assertions)
                 fixed_count[0] += 1
                 logger.info(f"[self_correct] fixed {method} {path}: {actual_status} → expected updated")
                 return case
@@ -1226,6 +1878,37 @@ class ApiCaseGenerator:
         # AI 修正失败，标记留到下一轮
         case["_self_correct_failed"] = True
         return case
+
+    @staticmethod
+    def _preserve_biz_code_assertion(case: Dict, before: Dict) -> None:
+        """修正轮里把正常流的业务码预期还原为修正前的成功码。
+
+        探测/执行拿到的是失败态时，LLM 几乎总会把 expected 改成那个失败值来
+        “让用例通过”，这会直接把业务缺陷固化成回归基线。请求参数可以让 AI 改，
+        业务码预期不行。
+        """
+        old_ok = next(
+            (a for a in (before.get("assertions") or [])
+             if isinstance(a, dict) and a.get("type") == "json_path"
+             and _classify_biz_code(a.get("expected")) == "success"),
+            None,
+        )
+        if not old_ok:
+            return
+        for a in (case.get("assertions") or []):
+            if not isinstance(a, dict) or a.get("type") != "json_path":
+                continue
+            if a.get("path") != old_ok.get("path"):
+                continue
+            if _classify_biz_code(a.get("expected")) != "failure":
+                return
+            a["expected"] = old_ok.get("expected")
+            a["match_type"] = old_ok.get("match_type", "equals")
+            logger.info(
+                f"[self_correct] 保留业务码预期 {old_ok['path']}={old_ok.get('expected')!r}，"
+                f"不采用 AI 改成的失败值"
+            )
+            return
 
     # ─── LLM 调用 ─────────────────────────────────────────────────────────────
 
@@ -1298,6 +1981,7 @@ class ApiCaseGenerator:
         return f"{noun}{verb}接口"
 
     async def _fill_descriptions(self, cases: List[Dict]) -> List[Dict]:
+        # 只补接口功能描述、不产出用例，故有意不注入技能方法论（避免稀释提示词）
         path_map: dict = {}
         for c in cases:
             p = c.get("path", "/")
@@ -1407,7 +2091,8 @@ class ApiCodeAnalyzer:
 
         await _p(10, "正在解析接口代码结构...")
 
-        system_prompt = get_system("code_analyze.yaml", "generate_from_code")
+        system_prompt = inject_api_methodology(
+            get_system("code_analyze.yaml", "generate_from_code"), "api_case_design")
 
         prompt = f"""以下是一段 {lang_hint} 接口实现代码，请仔细分析：
 
@@ -1632,7 +2317,8 @@ Base URL（如有）：{base_url or '（未提供，path 请使用相对路径�
             for i, item in enumerate(items[:10])
         )
 
-        system_prompt = get_system("code_analyze.yaml", "generate_diff_cases")
+        system_prompt = inject_api_methodology(
+            get_system("code_analyze.yaml", "generate_diff_cases"), "api_case_design")
         prompt = f"""根据以下需求与代码差异点，为每个差异生成 1-2 条专项测试用例，
 专门验证该差异是否真实存在（从测试角度触发和验证）。
 

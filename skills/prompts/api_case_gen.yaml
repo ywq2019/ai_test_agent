@@ -33,7 +33,13 @@ generate_cases:
        - path 格式: $.字段名.子字段名
        - expected: 使用真实响应中的精确值
        - match_type: equals（默认）| contains | type
-    3. 断言顺序: status_code 始终排第一个
+       - 统一响应体的业务码字段（$.code / $.errCode / $.result_code / $.success 等）必须断言，
+         即使 HTTP 状态码是 200 —— HTTP 200 不代表业务成功
+       - reqId / traceId / timestamp / token 等每次请求都会变的字段不得做 equals 断言，
+         最多用 match_type: exists
+    3. 业务异常场景（HTTP 2xx 但业务码为失败值）：assertions 必须包含业务码断言，
+       expected 用该场景真实应得的业务码；不得只断言 status_code
+    4. 断言顺序: status_code 始终排第一个
 
     ### Scenario Guidelines (场景指引)
     - 正常流: 所有参数正确填写，期望 2xx，验证核心业务字段

@@ -1,5 +1,6 @@
 """
 LangChain 工具注册模块 - 自动发现和注册技能
+仅保留文档解析工具（WebUI 自动化模块已移除）
 """
 import asyncio
 import yaml
@@ -7,27 +8,6 @@ from typing import Dict, List, Any, Optional
 from pathlib import Path
 from loguru import logger
 from langchain.tools import tool
-
-
-@tool
-def parse_page(
-    url: str,
-    browser_type: str = "chromium",
-    headless: bool = True
-) -> Dict[str, Any]:
-    """
-    解析页面元素，抓取网页中的可交互元素信息
-    
-    Args:
-        url: 目标网页URL
-        browser_type: 浏览器类型 (chromium/firefox/webkit)
-        headless: 是否使用无头模式
-    
-    Returns:
-        包含页面元素信息的字典
-    """
-    from skills.page_parser.scripts.run import execute
-    return asyncio.run(execute(url, browser_type, headless))
 
 
 @tool
@@ -49,80 +29,9 @@ def parse_document(
     return asyncio.run(execute(document_path, file_type))
 
 
-@tool
-def generate_cases(
-    page_elements: List[Dict[str, Any]],
-    url: str = "",
-    document_data: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """
-    基于页面元素和需求文档智能生成测试用例
-    
-    Args:
-        page_elements: 页面元素列表
-        url: 目标网页URL
-        document_data: 需求文档数据（可选）
-    
-    Returns:
-        包含测试用例的字典
-    """
-    from skills.case_generator_skill.scripts.run import execute
-    return asyncio.run(execute(page_elements, url, document_data))
-
-
-@tool
-def execute_tests(
-    cases: List[Dict[str, Any]],
-    url: str,
-    browser_type: str = "chromium",
-    headless: bool = True
-) -> Dict[str, Any]:
-    """
-    执行测试用例并返回结果
-    
-    Args:
-        cases: 测试用例列表
-        url: 目标网页URL
-        browser_type: 浏览器类型 (chromium/firefox/webkit)
-        headless: 是否使用无头模式
-    
-    Returns:
-        包含测试结果的字典
-    """
-    from skills.test_executor_skill.scripts.run import execute
-    return asyncio.run(execute(cases, url, browser_type, headless))
-
-
-@tool
-def generate_report(
-    task_id: int,
-    task_name: str,
-    results: List[Dict[str, Any]],
-    metadata: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """
-    生成测试报告（HTML和JSON格式）
-    
-    Args:
-        task_id: 任务ID
-        task_name: 任务名称
-        results: 测试结果列表
-        metadata: 额外元数据（可选）
-    
-    Returns:
-        包含报告路径的字典
-    """
-    from skills.report_generator_skill.scripts.run import execute
-    return asyncio.run(execute(task_id, task_name, results, metadata))
-
-
 # 核心工具列表
 CORE_TOOLS = [
-    parse_page,
     parse_document,
-    generate_cases,
-    execute_tests,
-    generate_report
 ]
 
 

@@ -225,7 +225,7 @@ class TestOwnerIsolation:
     def test_created_by_fields_in_db(self):
         """四张核心表都有 created_by 字段"""
         src = open("tools/database.py", encoding="utf-8").read()
-        for table in ["TestTask", "AICaseFile", "ApiProject", "TestPlan"]:
+        for table in ["AICaseFile", "ApiProject", "TestPlan", "ApiTestReport"]:
             assert f"created_by" in src, f"{table} 缺少 created_by"
         assert src.count("created_by = Column") >= 4
 
@@ -311,12 +311,6 @@ class TestPdfExport:
             return pdf
         pdf = asyncio.run(_run())
         print(f"\n    PDF 大小: {len(pdf)} bytes")
-
-    def test_webui_pdf_endpoint_registered(self):
-        src = open("api/routes/webui.py", encoding="utf-8").read()
-        assert '"/reports/{report_id}/pdf"' in src or "reports/{report_id}/pdf" in src
-        assert "html_to_pdf" in src
-        assert "application/pdf" in src
 
     def test_api_report_pdf_endpoint_registered(self):
         src = open("api/routes/api_test.py", encoding="utf-8").read()

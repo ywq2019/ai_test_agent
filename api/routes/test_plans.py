@@ -14,6 +14,7 @@ from tools.database import (
 )
 from api.auth import get_current_user, check_workspace_member, check_access
 from api.websocket_manager import ws_manager
+from tools.alerter import fire_alert
 # 辅助函数由 api_test.py 提供（避免重复定义）
 from api.routes.api_test import (
     _plan_dict, _step_dict, _plan_report_dict, _md_to_html,
@@ -80,6 +81,7 @@ async def create_test_plan(data: dict, db: AsyncSession = Depends(get_db), curre
         db.add(TestPlanStep(
             plan_id=plan.id, case_id=s.get("case_id"), case_project_id=s.get("case_project_id"),
             sort_order=s.get("sort_order", idx), enabled=s.get("enabled", True),
+            dataset_id=s.get("dataset_id"),
         ))
     await db.commit()
     await db.refresh(plan)
@@ -111,7 +113,36 @@ async def get_test_plan(plan_id: int, db: AsyncSession = Depends(get_db), curren
         )
         for s in steps_rows
     ]
+    await _attach_dataset_info(db, steps, cases_map)
     return _plan_dict(plan, steps)
+
+
+async def _attach_dataset_info(db: AsyncSession, steps: List[dict], cases_map: dict) -> None:
+    """把步骤绑定的数据集、以及用例默认数据集的名称与行数回填到步骤上。
+
+    没绑数据集的步骤在执行时会回退到用例默认数据集，前端不知道这条规则就会
+    把它显示成“只跑一次”；带上行数还能一眼看出这一步实际会发起多少次请求。
+    """
+    from tools.database import ApiDataset
+
+    for s in steps:
+        s["case_dataset_id"] = getattr(cases_map.get(s["case_id"]), "dataset_id", None)
+    ids = {s["dataset_id"] for s in steps if s.get("dataset_id")}
+    ids |= {s["case_dataset_id"] for s in steps if s.get("case_dataset_id")}
+    info = {}
+    if ids:
+        rows = (await db.execute(
+            select(ApiDataset).where(ApiDataset.id.in_(list(ids)))
+        )).scalars().all()
+        info = {d.id: d for d in rows}
+    for s in steps:
+        # 查不到就是已被删除，前端靠空名提示用户重选
+        d = info.get(s.get("dataset_id"))
+        s["dataset_name"] = (d.name if d else "") or ""
+        s["dataset_rows"] = (d.row_count if d else 0) or 0
+        cd = info.get(s.get("case_dataset_id"))
+        s["case_dataset_name"] = (cd.name if cd else "") or ""
+        s["case_dataset_rows"] = (cd.row_count if cd else 0) or 0
 
 
 @router.put("/test-plans/{plan_id}")
@@ -125,6 +156,18 @@ async def update_test_plan(plan_id: int, data: dict, db: AsyncSession = Depends(
                   "cron_expr", "cron_enabled"):
         if field in data:
             setattr(plan, field, data[field])
+    # 通知配置单独走校验：webhook 地址与事件名不能不经检查直接入库
+    try:
+        if "notify_enabled" in data:
+            plan.notify_enabled = bool(data["notify_enabled"])
+        if "notify_webhook_url" in data:
+            plan.notify_webhook_url = normalize_webhook_url(data["notify_webhook_url"])
+        if "notify_webhook_type" in data:
+            plan.notify_webhook_type = normalize_webhook_type(data["notify_webhook_type"])
+        if "notify_events" in data:
+            plan.notify_events = normalize_notify_events(data["notify_events"])
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     plan.updated_at = _dt.utcnow()
     await db.commit()
     await db.refresh(plan)
@@ -166,6 +209,7 @@ async def add_plan_steps(
         db.add(TestPlanStep(
             plan_id=plan_id, case_id=s.get("case_id"), case_project_id=s.get("case_project_id"),
             sort_order=s.get("sort_order", idx), enabled=s.get("enabled", True),
+            dataset_id=s.get("dataset_id"),
         ))
     plan.updated_at = _dt.utcnow()
     await db.commit()
@@ -300,6 +344,254 @@ async def revoke_webhook_token(
     return {"message": "webhook token 已撤销", "plan_id": plan_id}
 
 
+@router.post("/test-plans/{plan_id}/notify-test")
+async def test_plan_notify(
+    plan_id: int,
+    data: Optional[dict] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """真发一张测试卡片，验证 webhook 地址与机器人是否可用。
+
+    body 可带未保存的草稿 {notify_webhook_url, notify_webhook_type}，便于“先试后存”；
+    不传则用库里已保存的配置（再空则回退全局 ALERT_WEBHOOK_*）。
+    卡片里附的链接用最近一份报告的真实签名令牌，顺带验证“点开能不能看”。
+    """
+    import asyncio
+    from tools.alerter import send_card
+
+    plan = (await db.execute(select(TestPlan).where(TestPlan.id == plan_id))).scalar_one_or_none()
+    if not plan:
+        raise HTTPException(status_code=404, detail="测试计划不存在")
+    await check_access(db, plan, current_user, "测试计划")
+
+    cfg = snapshot_notify_config(plan)
+    draft = data or {}
+    try:
+        if draft.get("notify_webhook_url") is not None:
+            cfg["webhook_url"] = normalize_webhook_url(draft.get("notify_webhook_url"))
+        if draft.get("notify_webhook_type") is not None:
+            cfg["webhook_type"] = normalize_webhook_type(draft.get("notify_webhook_type"))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+    url, wtype = resolve_notify_target(cfg)
+    if not url:
+        raise HTTPException(status_code=400, detail="未配置 Webhook 地址（计划级与全局 ALERT_WEBHOOK_URL 均为空）")
+
+    latest = (await db.execute(
+        select(TestPlanReport).where(TestPlanReport.plan_id == plan_id)
+        .order_by(TestPlanReport.id.desc()).limit(1)
+    )).scalars().first()
+
+    card = build_plan_notify(
+        "success", plan_name=f"{plan.name}（测试消息）",
+        total=3, passed=3, failed=0, pass_rate=100.0,
+        executed_by=current_user.username, report_id=latest.id if latest else None,
+        step_results=[],
+    )
+    if not latest:
+        card["body"] += "\n\n> 该计划还没有执行记录，本次测试消息不带报告链接"
+
+    try:
+        # send_card 会抛出真实错误（fire_alert 会把错误吐成日志），这里需要把原因回给界面
+        await asyncio.to_thread(send_card, card["title"], card["body"], url, wtype,
+                                buttons=card["buttons"] or None, template=card["template"])
+    except Exception as e:
+        logger.warning(f"[plan_notify] 计划 {plan_id} 测试推送失败 ({wtype}): {e}")
+        return {"success": False, "webhook_type": wtype, "detail": str(e)[:300]}
+    return {"success": True, "webhook_type": wtype, "has_report_link": bool(card["buttons"]),
+            "detail": "已推送到群，请去飞书/钉钉查看卡片效果"}
+
+
+# ── IM 群机器人通知（飞书 / 钉钉 / 企业微信）───────────────────────────────
+
+_NOTIFY_TYPES = ("feishu", "dingtalk", "wecom")
+_NOTIFY_EVENTS = ("start", "success", "failed", "aborted")
+# 未显式配事件时只推执行结果，“开始执行”默认不打扰（CI 高频触发时会刷屏）
+_DEFAULT_NOTIFY_EVENTS = ("success", "failed", "aborted")
+_EVENT_BY_STATUS = {"passed": "success", "success": "success", "failed": "failed", "aborted": "aborted"}
+_EVENT_LABEL = {"start": "开始执行", "success": "执行通过", "failed": "执行失败", "aborted": "执行中断"}
+
+
+def normalize_notify_events(raw) -> str:
+    """把前端传的事件列表（list 或逗号串）收敛为白名单内的逗号串。非法事件名直接报错。"""
+    if raw is None:
+        return ""
+    items = [str(x) for x in raw] if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    out, seen = [], set()
+    for item in items:
+        e = item.strip().lower()
+        if not e:
+            continue
+        if e not in _NOTIFY_EVENTS:
+            raise ValueError(f"不支持的通知事件：{e}（可选 {'/'.join(_NOTIFY_EVENTS)}）")
+        if e not in seen:
+            seen.add(e)
+            out.append(e)
+    return ",".join(out)
+
+
+def normalize_webhook_url(raw) -> str:
+    """校验机器人地址：只允许 http(s)，限制长度（列宽度 512）。"""
+    url = (raw or "").strip()
+    if not url:
+        return ""
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("Webhook 地址必须以 http:// 或 https:// 开头")
+    if len(url) > 500:
+        raise ValueError("Webhook 地址过长（上限 500 字符）")
+    return url
+
+
+def normalize_webhook_type(raw) -> str:
+    """机器人类型只收三个已知值；空串表示“跟随全局配置”。"""
+    t = (raw or "").strip().lower()
+    if t and t not in _NOTIFY_TYPES:
+        raise ValueError(f"不支持的通知类型：{t}（可选 {'/'.join(_NOTIFY_TYPES)}）")
+    return t
+
+
+def snapshot_notify_config(plan) -> dict:
+    """在 ORM 会话内把通知配置取成普通字典带出——后台任务跳出一个 session 后再访问
+    属性会触发懒加载并抛异常，所以必须提前取平。"""
+    return {
+        "enabled": True if plan.notify_enabled is None else bool(plan.notify_enabled),
+        "webhook_url": plan.notify_webhook_url or "",
+        "webhook_type": plan.notify_webhook_type or "",
+        "events": plan.notify_events or "",
+    }
+
+
+def should_notify(cfg: Optional[dict], event: str) -> bool:
+    """事件过滤：总开关关闭或事件未订阅则不推。"""
+    if not cfg or not cfg.get("enabled", True):
+        return False
+    events = [e.strip() for e in (cfg.get("events") or "").split(",") if e.strip()]
+    return event in (events or _DEFAULT_NOTIFY_EVENTS)
+
+
+def resolve_notify_target(cfg: Optional[dict]) -> tuple:
+    """计划级配置优先，留空回退全局 ALERT_WEBHOOK_*，实现“不同计划发不同群”。"""
+    from tools.config import settings
+    cfg = cfg or {}
+    url = (cfg.get("webhook_url") or "").strip() or (settings.ALERT_WEBHOOK_URL or "")
+    wtype = (cfg.get("webhook_type") or "").strip().lower() or (settings.ALERT_WEBHOOK_TYPE or "wecom").lower()
+    return url, wtype
+
+
+def build_report_links(report_id: Optional[int]) -> tuple:
+    """返回 (只读报告页 URL, PDF 直链 URL)；未配 PUBLIC_BASE_URL 或无报告时返回空串。
+
+    必须用 PUBLIC_BASE_URL 而不是请求里的 Host：通知卡片是在飞书里点开的，
+    拼错地址（如容器内主机名、127.0.0.1）对用户就是死链。
+    """
+    from tools.config import settings
+    from tools.share_token import RES_PLAN_REPORT, make_token
+    base = (settings.PUBLIC_BASE_URL or "").rstrip("/")
+    if not base or not report_id:
+        return "", ""
+    st = make_token(RES_PLAN_REPORT, report_id)
+    return (f"{base}/share/plan-report/{report_id}?st={st}",
+            f"{base}/api/v1/shared/plan-reports/{report_id}/pdf?st={st}")
+
+
+def failure_lines(step_results: list, limit: int = 3) -> list:
+    """卡片里只列前 N 条未通过步骤，剩下的折叠成一句；长错误切成单行防卡片膨胀。"""
+    bad = [r for r in (step_results or []) if r.get("status") != "passed"]
+    lines = []
+    for r in bad[:limit]:
+        err = " ".join(str(r.get("error") or "").split())
+        seg = f"步骤{r.get('step', '?')} {r.get('case_name') or '-'}"
+        if err:
+            seg += f"：{err[:120]}"
+        lines.append(f"- {seg}")
+    if len(bad) > limit:
+        lines.append(f"- …另有 {len(bad) - limit} 步未通过")
+    return lines
+
+
+def build_plan_notify(event: str, *, plan_name: str, total: int, passed: int, failed: int,
+                      pass_rate: float, executed_by: str, report_id: Optional[int],
+                      step_results: Optional[list] = None,
+                      duration_ms: int = 0, with_links: bool = True) -> dict:
+    """组装通知卡片内容（纯函数，不碰 DB / 不发送，便于离线回归）。
+
+    返回 {title, body, buttons, template}；with_links=False 时不带按钮（用于共享链接
+    不可用的场景），同时在正文里说明原因，别让收件人以为平台坏了。
+    """
+    from tools.alerter import TEMPLATE_BY_STATUS
+    label = _EVENT_LABEL.get(event, event)
+    icon = {"success": "✅", "failed": "❌", "aborted": "⚠️", "start": "🚀"}.get(event, "ℹ️")
+
+    if event == "start":
+        title = f"{icon} 测试计划开始执行 · {plan_name}"
+        body = (
+            f"> **计划**：{plan_name}\n\n"
+            f"> **待执行**：共 {total} 步\n\n"
+            f"> **触发者**：{executed_by or 'system'}"
+        )
+        return {"title": title, "body": body, "buttons": [], "template": "blue"}
+
+    title = f"{icon} 测试计划{label} · {plan_name}"
+    parts = [
+        f"> **计划**：{plan_name}",
+        f"> **结果**：{label}　通过率 {pass_rate}%",
+        f"> **步骤**：共 {total} 步，通过 {passed}，未通过 {failed}",
+    ]
+    if duration_ms:
+        parts.append(f"> **耗时**：{round(duration_ms / 1000, 1)}s")
+    parts.append(f"> **触发者**：{executed_by or 'system'}")
+    body = "\n\n".join(parts)
+
+    bad = failure_lines(step_results or [])
+    if bad:
+        body += "\n\n**未通过步骤**\n" + "\n".join(bad)
+
+    buttons = []
+    if with_links and report_id:
+        page_url, pdf_url = build_report_links(report_id)
+        if page_url:
+            buttons.append({"text": "查看报告", "url": page_url})
+        if pdf_url:
+            buttons.append({"text": "下载 PDF", "url": pdf_url})
+        if not buttons:
+            body += "\n\n> 未配置 PUBLIC_BASE_URL，本次通知不含报告直达链接"
+    elif not report_id:
+        body += "\n\n> 本次执行未能生成报告记录"
+
+    return {
+        "title": title, "body": body, "buttons": buttons,
+        "template": TEMPLATE_BY_STATUS.get(event, "blue"),
+    }
+
+
+async def _notify_plan(event: str, notify_cfg: Optional[dict], **card_kwargs) -> None:
+    """按计划级配置推送一张卡片；开关/事件不符则静默返回。
+
+    fire_alert 是同步阻塞发送（最大 8s），放 to_thread 里跑，不要卡住事件循环；
+    它内部失败只打日志，执行结果通知不能反过来把计划执行带崩。
+    """
+    import asyncio
+    if not should_notify(notify_cfg, event):
+        return
+    url, wtype = resolve_notify_target(notify_cfg)
+    if not url:
+        logger.info(f"[plan_notify] 计划未配 webhook 且全局 ALERT_WEBHOOK_URL 为空，跳过 {event} 通知")
+        return
+    extra = dict(card_kwargs)
+    link_plan_id = extra.pop("plan_id", None)
+    card = build_plan_notify(event, **extra)
+    # 防抖关闭（rate_limit=0）：这是每次执行的业务事件而不是重复报错，同一 report_id 不会重发；
+    # 而 CI 连续失败时吞掉后几条反而会让人误判“已经修好了”
+    await asyncio.to_thread(
+        fire_alert, card["body"],
+        title=card["title"], webhook=url, webhook_type=wtype,
+        buttons=card["buttons"] or None, template=card["template"], rate_limit=0,
+        fingerprint=f"plan_{event}_{link_plan_id}_{extra.get('report_id')}",
+    )
+
+
 async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, executed_by: str = ""):
     """后台执行测试计划：顺序执行 + 共享 var_store + 步骤级报告。
     callback_url：可选，执行完成后向该 URL 发送 POST 回调（用于 CI/CD 流水线状态通知）。
@@ -318,6 +610,8 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
     plan_name = ""
     plan_workspace_id = None
     report_id = None
+    plan_notify: dict = {}      # 计划级通知配置快照（session 内取好）
+    aborted = False             # 执行中途抛异常，区别于“跑完了但有失败”
 
     try:
         steps_plain, cases_plain, projects_plain = [], {}, {}
@@ -332,6 +626,7 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
             plan_workspace_id   = plan.workspace_id
             plan_proxy_url      = plan.proxy_url or ""
             plan_hosts_map_text = plan.hosts_map or ""
+            plan_notify         = snapshot_notify_config(plan)
 
             steps_rows = (await db.execute(
                 _sel(TestPlanStep).where(TestPlanStep.plan_id == plan_id, TestPlanStep.enabled == True)
@@ -348,7 +643,8 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
                                                 plan_workspace_id)
                 return
 
-            steps_plain = [{"case_id": s.case_id, "case_project_id": s.case_project_id, "sort_order": s.sort_order}
+            steps_plain = [{"case_id": s.case_id, "case_project_id": s.case_project_id,
+                            "sort_order": s.sort_order, "dataset_id": s.dataset_id}
                            for s in steps_rows]
             project_ids = list({s["case_project_id"] for s in steps_plain if s["case_project_id"]})
             if project_ids:
@@ -361,6 +657,23 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
             case_ids = [s["case_id"] for s in steps_plain]
             cases_rows = (await db.execute(_sel(ApiCase).where(ApiCase.id.in_(case_ids)))).scalars().all()
             cases_plain = {c.id: ApiExecutor._case_to_dict(c) for c in cases_rows}
+
+            # 步骤绑了数据集就按行重复跑：这是“定时任务 / CI 也能跑参数化”的落地点 ——
+            # cron 和 webhook 手上没有 multipart 文件，只能引用已入库的数据。
+            # 步骤没绑时回退到用例自己的默认数据集。
+            from tools.config import settings as _settings
+            from skills.dataset_store import load_rows_map
+            _ds_ids = []
+            for st in steps_plain:
+                c = cases_plain.get(st["case_id"]) or {}
+                st["dataset_id"] = st.get("dataset_id") or c.get("dataset_id")
+                if st["dataset_id"]:
+                    _ds_ids.append(st["dataset_id"])
+            _rows_map = await load_rows_map(db, _ds_ids)
+            for st in steps_plain:
+                _rows = _rows_map.get(st["dataset_id"]) or []
+                # 入库行可能多于单次执行上限，截断保持与手动跑数据驱动一致的口径
+                st["rows"] = _rows[:_settings.CSV_MAX_ROWS]
 
             all_pid = list({s["case_project_id"] for s in steps_plain if s["case_project_id"]})
             if plan.project_id and plan.project_id not in all_pid:
@@ -382,6 +695,10 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
                 scripts_by_project[pid] = proj_scripts + [s for s in global_scripts if s["name"] not in proj_names]
 
         total_steps = len(steps_plain)
+        total_runs = sum(max(1, len(s.get("rows") or [])) for s in steps_plain)
+        await _notify_plan("start", plan_notify, plan_id=plan_id, plan_name=plan_name,
+                           total=total_steps, passed=0, failed=0, pass_rate=0,
+                           executed_by=executed_by, report_id=None)
         for idx, step in enumerate(steps_plain):
             case_dict = cases_plain.get(step["case_id"])
             if not case_dict:
@@ -401,34 +718,76 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
             _proxy_kwargs = build_proxy_kwargs(effective_proxy)
             _hosts_map = {**parse_hosts_map(proj.get("hosts_map") or ""), **parse_hosts_map(plan_hosts_map_text)}
             _transport = make_transport(_hosts_map, verify=False)
+            runs = step.get("rows") or []
+            row_total = max(1, len(runs))
             await ws_manager.broadcast_all({"type": "plan_step_start", "plan_id": plan_id,
                                             "step": idx+1, "total": total_steps,
+                                            "total_runs": total_runs, "row_total": row_total,
                                             "case_name": case_dict.get("name", "")})
+
+            def _entry(result, r_i, row):
+                return {"step": idx+1, "case_id": case_dict.get("id"),
+                        "case_name": case_dict.get("name", ""), "module": case_dict.get("module", ""),
+                        "project_name": project_name, "method": result.get("method", ""),
+                        "url": result.get("url", ""), "status_code": result.get("status_code"),
+                        "duration_ms": result.get("duration_ms", 0), "status": result.get("status", "failed"),
+                        "assertions": result.get("assertions", []), "error": result.get("error", ""),
+                        "extracted_vars": result.get("extracted_vars", {}),
+                        "response_preview": result.get("response_preview", ""),
+                        # 绑了数据集才有行号；单行时留 None，前端就不会多渲染一个“第 1/1 行”
+                        "row_index": (r_i + 1) if row_total > 1 else None,
+                        "row_total": row_total if row_total > 1 else None,
+                        "dataset_id": step.get("dataset_id") if row_total > 1 else None,
+                        "_csv_row": row}
+
             try:
+                # client 放在行循环外层：一个数据集 500 行不该握 500 次手
                 async with httpx.AsyncClient(transport=_transport, verify=False, timeout=30.0, **_proxy_kwargs) as client:
-                    result = await executor._run_case(
-                        client, base_url, case_dict, auth_headers, global_headers,
-                        var_store=var_store, custom_scripts=step_scripts, project_name=project_name,
-                    )
+                    for r_i, row in enumerate(runs or [None]):
+                        # 行变量只作用于本行。_run_case 会把提取的变量写回传进去的 dict，
+                        # 所以给它一份副本，跑完再手动把 extracted_vars 并回共享池，
+                        # 否则第 1 行提取的 userId 会漏进第 2 行，行与行就不独立了
+                        scope = dict(var_store)
+                        if row:
+                            scope.update(row)
+                        try:
+                            result = await executor._run_case(
+                                client, base_url, case_dict, auth_headers, global_headers,
+                                var_store=scope, custom_scripts=step_scripts, project_name=project_name,
+                            )
+                        except Exception as row_err:
+                            result = {"case_id": case_dict.get("id"), "case_name": case_dict.get("name", ""),
+                                      "method": case_dict.get("method", ""), "url": base_url + case_dict.get("path", ""),
+                                      "status_code": None, "duration_ms": 0, "status": "failed",
+                                      "assertions": [], "error": str(row_err), "extracted_vars": {},
+                                      "response_preview": ""}
+                        for _k, _v in (result.get("extracted_vars") or {}).items():
+                            var_store[_k] = _v
+                        step_results.append(_entry(result, r_i, row))
+                        await ws_manager.broadcast_all({"type": "plan_step_done", "plan_id": plan_id,
+                                                        "step": idx+1, "total": total_steps,
+                                                        "total_runs": total_runs,
+                                                        "row": r_i + 1, "row_total": row_total,
+                                                        "case_name": case_dict.get("name", ""),
+                                                        "status": result.get("status"),
+                                                        "duration_ms": result.get("duration_ms", 0),
+                                                        "method": result.get("method", ""),
+                                                        "status_code": result.get("status_code"),
+                                                        "error": result.get("error", ""),
+                                                        "var_store": dict(var_store)})
             except Exception as step_err:
-                result = {"case_id": case_dict.get("id"), "case_name": case_dict.get("name", ""),
-                          "method": case_dict.get("method", ""), "url": base_url + case_dict.get("path", ""),
-                          "status_code": None, "duration_ms": 0, "status": "failed",
-                          "assertions": [], "error": str(step_err), "extracted_vars": {}, "response_preview": ""}
-            step_results.append({"step": idx+1, "case_id": case_dict.get("id"),
-                                  "case_name": case_dict.get("name", ""), "module": case_dict.get("module", ""),
-                                  "project_name": project_name, "method": result.get("method", ""),
-                                  "url": result.get("url", ""), "status_code": result.get("status_code"),
-                                  "duration_ms": result.get("duration_ms", 0), "status": result.get("status", "failed"),
-                                  "assertions": result.get("assertions", []), "error": result.get("error", ""),
-                                  "extracted_vars": result.get("extracted_vars", {}),
-                                  "response_preview": result.get("response_preview", "")})
-            await ws_manager.broadcast_all({"type": "plan_step_done", "plan_id": plan_id,
-                                            "step": idx+1, "total": total_steps,
-                                            "case_name": case_dict.get("name", ""),
-                                            "status": result.get("status"), "duration_ms": result.get("duration_ms", 0),
-                                            "method": result.get("method", ""), "status_code": result.get("status_code"),
-                                            "error": result.get("error", ""), "var_store": dict(var_store)})
+                # 连 client 都建不起来（代理 / hosts 配置坏了等），整步记一条失败，
+                # 不让一个步骤把后面的计划步骤全拖没
+                logger.warning(f"[plan_exec] 步骤 {idx+1} 初始化失败: {step_err}")
+                step_results.append(_entry({"status": "failed", "error": str(step_err)}, 0, None))
+                await ws_manager.broadcast_all({"type": "plan_step_done", "plan_id": plan_id,
+                                                "step": idx+1, "total": total_steps,
+                                                "total_runs": total_runs,
+                                                "row": 1, "row_total": 1,
+                                                "case_name": case_dict.get("name", ""),
+                                                "status": "failed", "duration_ms": 0,
+                                                "method": "", "status_code": None,
+                                                "error": str(step_err), "var_store": dict(var_store)})
 
         passed      = sum(1 for r in step_results if r["status"] == "passed")
         total       = len(step_results)
@@ -456,6 +815,7 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
 
     except Exception as e:
         logger.error(f"[plan_exec] 计划 {plan_id} 执行异常: {e}", exc_info=True)
+        aborted = True
         try:
             async with _session_maker() as db:
                 plan_upd = (await db.execute(_sel(TestPlan).where(TestPlan.id == plan_id))).scalar_one_or_none()
@@ -490,20 +850,16 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
         except Exception as cb_err:
             logger.warning(f"[webhook] 回调失败: {callback_url} → {cb_err}")
 
-    # 执行完成通知（钉钉/企微/飞书），ALERT_WEBHOOK_URL 有配置时推送
+    # 执行完成通知（飞书/钉钉/企微）：计划级 webhook 优先，事件开关按计划配置
     try:
-        from tools.config import settings
-        if settings.ALERT_WEBHOOK_URL:
-            from tools.alerter import fire_alert
-            icon = "✅" if final_status == "passed" else "❌"
-            title = f"{icon} 测试计划执行完成"
-            body = (
-                f"> **计划**：{plan_name}\n\n"
-                f"> **结果**：{final_status}　通过率 {pass_rate}%\n\n"
-                f"> **步骤**：共 {total} 步，通过 {passed} 步，失败 {failed_count} 步\n\n"
-                f"> **触发者**：{executed_by or 'system'}"
-            )
-            fire_alert(body, title=title, fingerprint=f"plan_done_{plan_id}_{report_id}")
+        event = "aborted" if aborted else _EVENT_BY_STATUS.get(final_status, "failed")
+        await _notify_plan(
+            event, plan_notify,
+            plan_id=plan_id, plan_name=plan_name or f"#{plan_id}",
+            total=total, passed=passed, failed=failed_count, pass_rate=pass_rate,
+            executed_by=executed_by, report_id=report_id, step_results=step_results,
+            duration_ms=sum(int(r.get("duration_ms") or 0) for r in step_results),
+        )
     except Exception as _notify_err:
         logger.warning(f"[plan_exec] 通知推送失败: {_notify_err}")
 
@@ -548,164 +904,18 @@ async def get_plan_report(report_id: int, db: AsyncSession = Depends(get_db),
 @router.get("/test-plans/reports/{report_id}/pdf")
 async def export_plan_report_pdf(report_id: int, db: AsyncSession = Depends(get_db),
                                  current_user: User = Depends(get_current_user)):
-    """将测试计划报告导出为详细 PDF。"""
-    from fastapi.responses import Response
-    from urllib.parse import quote
-    from datetime import timezone, timedelta
-    from tools.pdf_exporter import html_to_pdf
+    """将测试计划报告导出为详细 PDF（登录态）。
+
+    渲染逻辑在 api/report_render.py，与通知卡片里的签名直链共用；
+    分享版见 GET /shared/plan-reports/{report_id}/pdf。
+    """
+    from api.report_render import plan_report_pdf_response
 
     r = (await db.execute(select(TestPlanReport).where(TestPlanReport.id == report_id))).scalar_one_or_none()
     if not r:
         raise HTTPException(status_code=404, detail="报告不存在")
     await _check_report_access(db, r, current_user)
-
-    _TZ = timezone(timedelta(hours=8))
-    def _fmt(dt):
-        if not dt: return "—"
-        if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(_TZ).strftime("%Y-%m-%d %H:%M:%S")
-
-    rdict     = _plan_report_dict(r)
-    details   = rdict.get("details") or []
-    total     = rdict.get("total", 0)
-    passed    = rdict.get("passed", 0)
-    failed    = rdict.get("failed", 0)
-    pass_rate = rdict.get("pass_rate", 0)
-    title     = f"{r.plan_name or '测试计划'} 报告"
-    created   = _fmt(r.created_at)
-    now       = __import__('datetime').datetime.now(_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    analysis  = rdict.get("analysis", "")
-    executor  = rdict.get("created_by") or "—"
-    pr_color  = "#52c41a" if pass_rate >= 80 else "#ff4d4f"
-
-    # 变量快照
-    var_snap = rdict.get("var_snapshot") or {}
-    var_rows = "".join(
-        f"<tr><td style='font-weight:500'>{k}</td><td style='word-break:break-all;color:#555'>{v}</td></tr>"
-        for k, v in var_snap.items()
-    ) if var_snap else "<tr><td colspan='2' style='color:#aaa;text-align:center'>无</td></tr>"
-
-    rows = ""
-    for d in details:
-        st  = d.get("status", "")
-        sty = {"passed": "background:#f6ffed;color:#389e0d", "failed": "background:#fff1f0;color:#cf1322"}.get(st, "background:#fffbe6;color:#ad6800")
-        lbl = {"passed": "✓ 通过", "failed": "✗ 失败"}.get(st, st)
-        err = str(d.get("error") or "—")[:300]
-        # 断言详情
-        assertions = d.get("assertions") or []
-        asr_html = ""
-        if assertions:
-            asr_lines = []
-            for a in assertions:
-                ok = a.get("passed", True)
-                ico = "✓" if ok else "✗"
-                col = "#389e0d" if ok else "#cf1322"
-                asr_lines.append(f"<span style='color:{col}'>{ico} {a.get('field','')} {a.get('comparator','')} {a.get('expected','')}</span>")
-            asr_html = "<br>".join(asr_lines)
-        rows += (
-            f"<tr>"
-            f"<td style='color:#aaa;text-align:center'>{d.get('step','')}</td>"
-            f"<td style='font-weight:500'>{d.get('case_name','-')}</td>"
-            f"<td style='font-size:11px;color:#666'>{d.get('project_name','')}</td>"
-            f"<td><span class='method'>{d.get('method','')}</span></td>"
-            f"<td style='text-align:center'>{d.get('status_code','—')}</td>"
-            f"<td><span style='padding:2px 8px;border-radius:10px;font-size:11px;{sty}'>{lbl}</span></td>"
-            f"<td style='text-align:right;color:#666'>{d.get('duration_ms',0)} ms</td>"
-            f"<td style='font-size:11px;color:#888;word-break:break-all'>{err}</td>"
-            f"<td style='font-size:11px;line-height:1.8'>{asr_html or '—'}</td>"
-            f"</tr>"
-        )
-
-    analysis_block = ""
-    if analysis:
-        analysis_html = _md_to_html(analysis)
-        analysis_block = f"""
-<div class="section" style="page-break-inside:avoid">
-  <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px;
-              padding:10px 16px;border-radius:8px 8px 0 0;
-              background:linear-gradient(90deg,#1d4ed8 0%,#3a7bd5 100%);color:#fff">
-    <span style="font-size:18px">🤖</span>
-    <span style="font-size:15px;font-weight:700;letter-spacing:.3px">AI 智能分析结论</span>
-  </div>
-  <div style="border:1px solid #c7d8f8;border-top:none;border-radius:0 0 8px 8px;
-              padding:20px 24px;background:#f8fbff;line-height:1.75">
-    {analysis_html}
-  </div>
-</div>"""
-
-    html_str = f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><title>{title}</title>
-<style>
-*{{box-sizing:border-box;margin:0;padding:0}}
-body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:#1a1a1a;font-size:13px;line-height:1.6}}
-.cover{{background:linear-gradient(135deg,#1a1a2e 0%,#16213e 50%,#0f3460 100%);color:#fff;padding:48px}}
-.cover h1{{font-size:28px;font-weight:700;margin-bottom:6px}}
-.cover .sub{{font-size:14px;opacity:.65;margin-bottom:24px}}
-.cover .meta{{font-size:12px;opacity:.5;margin-top:16px}}
-.body{{padding:32px 48px}}
-.section{{margin-bottom:32px}}
-.section h2{{font-size:17px;font-weight:700;padding-bottom:8px;border-bottom:2px solid #e8e8e8;margin-bottom:16px}}
-.stats{{display:flex;gap:14px}}
-.stat{{flex:1;background:#fafafa;border:1px solid #e8e8e8;border-radius:8px;padding:14px;text-align:center}}
-.stat .n{{font-size:30px;font-weight:700}}.stat .l{{font-size:11px;color:#888;margin-top:2px}}
-table{{width:100%;border-collapse:collapse}}
-th,td{{padding:8px 10px;border:1px solid #e8e8e8;text-align:left;font-size:12px;vertical-align:top}}
-th{{background:#f5f7fa;font-weight:600;color:#555}}
-tr:nth-child(even) td{{background:#fafbff}}
-.method{{display:inline-block;padding:1px 7px;border-radius:3px;font-size:11px;font-weight:700;background:#e6f4ff;color:#0958d9}}
-.footer{{text-align:center;color:#bbb;font-size:11px;padding:20px 48px;border-top:1px solid #eee;margin-top:16px}}
-@media print{{body{{-webkit-print-color-adjust:exact;print-color-adjust:exact}}}}
-</style></head><body>
-<div class="cover">
-  <div style="font-size:11px;opacity:.4;margin-bottom:10px;letter-spacing:2px">TEST PLAN REPORT</div>
-  <h1>{title}</h1>
-  <div class="sub">测试计划执行报告</div>
-  <div style="display:flex;gap:24px;font-size:13px">
-    <span>执行时间：{created}</span>
-    <span>执行者：{executor}</span>
-    <span>通过率：<b style="color:{'#52c41a' if pass_rate>=80 else '#ff4d4f'}">{pass_rate}%</b></span>
-  </div>
-  <div class="meta">导出时间：{now}</div>
-</div>
-<div class="body">
-<div class="section">
-  <h2>📊 执行统计</h2>
-  <div class="stats">
-    <div class="stat"><div class="n" style="color:#1890ff">{total}</div><div class="l">总步骤数</div></div>
-    <div class="stat"><div class="n" style="color:#52c41a">{passed}</div><div class="l">通过</div></div>
-    <div class="stat"><div class="n" style="color:#ff4d4f">{failed}</div><div class="l">失败</div></div>
-    <div class="stat"><div class="n" style="color:{pr_color}">{pass_rate}%</div><div class="l">通过率</div></div>
-  </div>
-</div>
-<div class="section">
-  <h2>📋 步骤详情</h2>
-  <table>
-    <thead><tr><th style="width:36px">#</th><th>用例名称</th><th>所属项目</th><th style="width:60px">方法</th><th style="width:60px">状态码</th><th style="width:72px">结果</th><th style="width:72px">耗时</th><th>错误信息</th><th>断言结果</th></tr></thead>
-    <tbody>{rows if rows else '<tr><td colspan="9" style="text-align:center;color:#aaa;padding:24px">暂无执行数据</td></tr>'}</tbody>
-  </table>
-</div>
-<div class="section">
-  <h2>🔑 变量快照</h2>
-  <table>
-    <thead><tr><th style="width:200px">变量名</th><th>值</th></tr></thead>
-    <tbody>{var_rows}</tbody>
-  </table>
-</div>
-{analysis_block}
-</div>
-<div class="footer">本报告由 AI 测试平台自动生成 · {now}</div>
-</body></html>"""
-
-    try:
-        pdf_bytes = await html_to_pdf(html_str=html_str)
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-    encoded = quote(f"{r.plan_name or 'plan_report'}_{report_id}.pdf", safe="")
-    return Response(
-        content=pdf_bytes, media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"},
-    )
+    return await plan_report_pdf_response(_plan_report_dict(r), report_id, r.created_at)
 
 
 @router.delete("/test-plans/reports/batch")

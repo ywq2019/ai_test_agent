@@ -2,13 +2,17 @@
 接口测试执行引擎
 使用 httpx.AsyncClient 执行用例，支持状态码 / JSONPath / 响应时间三种断言
 支持：前置用例（setup_cases）自动刷新 token + 鉴权失败自动重试
+支持：shared_context 在一次批量执行内复用 client 与前置登录结果（数据驱动用）
 """
 import base64
 import time
+import asyncio
+from contextlib import asynccontextmanager
 from typing import List, Dict, Any, Optional, Callable
 from urllib.parse import urlencode
 from loguru import logger
 from skills.param_resolver import resolve_obj, resolve_str, set_global_var, flush_global_vars
+from skills.attachment_store import is_file_ref as _is_file_ref
 
 
 def _parse_hosts_map(hosts_text: str) -> dict:
@@ -97,7 +101,73 @@ def build_proxy_kwargs(proxy_url: str) -> dict:
     return {"proxies": {"all://": proxy_url}}
 
 
+def _as_str(val: Any, default: str = "") -> str:
+    """占位符解析可能返回非字符串（整个值就是占位符时会做 JSON 类型推断），
+    拼接 URL 前必须统一成字符串，否则 path={{var:port}} 这类用法会抛 TypeError。"""
+    if val is None:
+        return default
+    return val if isinstance(val, str) else str(val)
+
+
+class ExecContext:
+    """一次批量 / 数据驱动执行内共享的 HTTP 客户端、变量池与前置用例结果。
+
+    数据驱动若每行都独立调 execute_cases，会每行重建 client（重新 TLS 握手）
+    并把前置登录重跑一遍 —— 500 行就是 500 次登录，既慢又容易触发风控/顶号。
+    """
+
+    def __init__(self, client, project_name: str):
+        self.client = client
+        self.project_name = project_name
+        self.var_store: Dict[str, Any] = {}   # 前置用例产出的共享变量（token 等）
+        self.setup_done = False
+
+
 class ApiExecutor:
+
+    def _build_client(self, project: Dict):
+        """按项目配置创建 httpx AsyncClient（代理 + hosts 映射 + 跳过证书校验）。"""
+        import httpx
+        proxy_url = project.get("proxy_url") or ""
+        if proxy_url and "://" not in proxy_url:
+            proxy_url = "http://" + proxy_url
+        hosts_map = _parse_hosts_map(project.get("hosts_map") or "")
+        return httpx.AsyncClient(
+            transport=_make_transport(hosts_map, verify=False),
+            verify=False, timeout=30.0, **build_proxy_kwargs(proxy_url),
+        )
+
+    @asynccontextmanager
+    async def _client_for(self, project: Dict, ctx: Optional[ExecContext]):
+        """有共享 ctx 就复用它的 client，否则本次调用自建并负责关闭。"""
+        if ctx is not None:
+            yield ctx.client
+            return
+        client = self._build_client(project)
+        try:
+            yield client
+        finally:
+            await client.aclose()
+
+    @asynccontextmanager
+    async def shared_context(self, project: Dict):
+        """跨多次 execute_cases 复用 client 与前置登录结果，退出时统一 flush 全局变量。
+
+        用法（数据驱动）：
+            async with api_executor.shared_context(proj_dict) as ctx:
+                for row in rows:
+                    await api_executor.execute_cases(proj_dict, cases, ctx=ctx, extra_var_store=row)
+        """
+        client = self._build_client(project)
+        ctx = ExecContext(client, project.get("name", ""))
+        try:
+            yield ctx
+        finally:
+            try:
+                await flush_global_vars(source_project=ctx.project_name)
+            except Exception as fe:
+                logger.warning(f"[exec] flush_global_vars 失败: {fe}")
+            await client.aclose()
 
     async def _run_setup_cases(
         self,
@@ -106,10 +176,17 @@ class ApiExecutor:
         custom_scripts: Optional[List],
         var_store: Dict,
         progress_cb: Optional[Callable],
-    ) -> None:
-        """执行前置用例，刷新全局 token 等变量。"""
+        owner_name: str = "",
+    ) -> List[Dict]:
+        """执行前置用例，刷新全局 token 等变量，并返回逐个用例的执行摘要。
+
+        owner_name 非空时说明这批前置只属于某一条主用例（用例级前置），
+        进度消息带上它，前端才不会把“登录”前置误认成整批次的全局登录。
+        前置用例自己的 setup_cases 不在这里展开：只走一层，避免 A↔B 互相引用绕成死循环。
+        """
+        summaries: List[Dict] = []
         if not setup_cases:
-            return
+            return summaries
         from tools.database import async_session_maker, ApiCase, ApiProject
         from sqlalchemy import select
         from skills.param_resolver import _gvar_cache
@@ -118,7 +195,11 @@ class ApiExecutor:
             case_id = sc.get("case_id")
             project_id = sc.get("project_id")
             label = sc.get("label", f"前置用例#{case_id}")
+            entry = {"case_id": case_id, "project_id": project_id, "label": label,
+                     "status": "skipped", "error": "", "extracted_vars": {}}
+            summaries.append(entry)
             if not case_id or not project_id:
+                entry["error"] = "引用缺少 case_id / project_id"
                 continue
             try:
                 async with async_session_maker() as db:
@@ -142,6 +223,8 @@ class ApiExecutor:
 
                 if not proj or not case:
                     logger.warning(f"[setup] 前置用例 {label} 不存在，跳过")
+                    entry["status"] = "missing"
+                    entry["error"] = "前置用例或所属项目已被删除"
                     continue
 
                 setup_base_url = (proj.base_url or "").rstrip("/")
@@ -153,7 +236,8 @@ class ApiExecutor:
                 case_dict = self._case_to_dict(case)
 
                 if progress_cb:
-                    await progress_cb({"type": "setup", "label": label, "status": "running"})
+                    await progress_cb({"type": "setup", "label": label, "status": "running",
+                                       "owner": owner_name})
 
                 result = await self._run_case(
                     client, setup_base_url, case_dict,
@@ -162,14 +246,64 @@ class ApiExecutor:
                     project_name=proj.name,
                 )
                 status = result.get("status", "failed")
+                entry["status"] = status
+                entry["error"] = result.get("error") or ""
+                entry["status_code"] = result.get("status_code")
+                entry["duration_ms"] = result.get("duration_ms", 0)
+                entry["extracted_vars"] = result.get("extracted_vars") or {}
+                entry["response_preview"] = result.get("response_preview", "")
                 logger.info(f"[setup] 前置用例「{label}」执行{status}，"
                             f"提取变量: {result.get('extracted_vars', {})}")
 
                 if progress_cb:
-                    await progress_cb({"type": "setup", "label": label, "status": status})
+                    await progress_cb({"type": "setup", "label": label, "status": status,
+                                       "owner": owner_name})
 
             except Exception as e:
                 logger.warning(f"[setup] 前置用例「{label}」执行异常: {e}")
+                entry["status"] = "error"
+                entry["error"] = f"{type(e).__name__}: {e}"
+        return summaries
+
+    async def ensure_case_setup(
+        self,
+        client,
+        case: Dict,
+        custom_scripts: Optional[List],
+        var_store: Dict,
+        progress_cb: Optional[Callable] = None,
+        done_ids: Optional[set] = None,
+    ) -> List[Dict]:
+        """跑完一条用例自己的前置，返回前置执行明细（无前置时返回空列表）。
+
+        done_ids：本次批次里已经跑过的用例 id。测试计划式的“先点赞再取消点赞”
+        一口气跑两条时，取消点赞的前置（点赞）刚刚已经跑过了，不该再打一次；
+        只执行单独一条用例时 done_ids 为空，前置正常补跑。
+        前置失败不拦主用例：主用例照跑，让失败原因留在自己那一行里更好定位。
+        前置提取的变量写进批次共享的 var_store，与项目级前置同口径（local = 本次执行链）。
+        """
+        refs = [sc for sc in (case.get("setup_cases") or [])
+                if isinstance(sc, dict) and sc.get("case_id")]
+        if not refs:
+            return []
+        if done_ids:
+            # 只滤掉本批已跑过的前置，剩下的照跑（部分命中时不能整批丢弃）
+            pending = [sc for sc in refs if sc.get("case_id") not in done_ids]
+            skipped = [{"case_id": sc.get("case_id"), "project_id": sc.get("project_id"),
+                        "label": sc.get("label", f"前置用例#{sc.get('case_id')}"),
+                        "status": "skipped", "error": "本次执行中已跑过，不重复调用",
+                        "extracted_vars": {}} for sc in refs if sc.get("case_id") in done_ids]
+            if not pending:
+                return skipped
+            summaries = await self._run_setup_cases(
+                client, pending, custom_scripts, var_store, progress_cb,
+                owner_name=case.get("name", ""),
+            )
+            return summaries + skipped
+        return await self._run_setup_cases(
+            client, refs, custom_scripts, var_store, progress_cb,
+            owner_name=case.get("name", ""),
+        )
 
     def _is_auth_error(self, result: Dict, patterns: List[Dict]) -> bool:
         """判断执行结果是否命中鉴权失败特征。"""
@@ -214,6 +348,14 @@ class ApiExecutor:
             "assertions": case.assertions, "var_extracts": case.var_extracts or [],
             "priority": case.priority, "enabled": case.enabled,
             "description": case.description or "",
+            "dataset_id": case.dataset_id,
+            # 用例级超时与轮询等待：计划/前置路径也走 _run_case，
+            # 缺这两项会让配了轮询的异步接口只发一次请求就往下走（与单条执行不一致）
+            "timeout_ms": case.timeout_ms,
+            "poll_config": case.poll_config,
+            # 带上用例级前置引用：计划路径不展开（步骤顺序本身就是前置），
+            # 但完整 dict 能让上层（计划报告、调试日志）看到配置存在
+            "setup_cases": case.setup_cases or [],
         }
 
     async def execute_cases(
@@ -223,47 +365,60 @@ class ApiExecutor:
         progress_cb: Optional[Callable] = None,
         custom_scripts: Optional[List] = None,
         extra_var_store: Optional[Dict] = None,  # CSV 数据驱动注入的额外变量
+        ctx: Optional[ExecContext] = None,       # 共享 client / 前置登录结果
     ) -> Dict[str, Any]:
-        import httpx
-
         auth_headers = self.build_auth_headers(project)
         global_headers = project.get("global_headers") or {}
         base_url = (project.get("base_url") or "").rstrip("/")
         project_name = project.get("name", "")
         setup_cases = project.get("setup_cases") or []
         auth_error_patterns = project.get("auth_error_patterns") or []
-        proxy_url = project.get("proxy_url") or ""
-        hosts_map = _parse_hosts_map(project.get("hosts_map") or "")
         enabled = [c for c in cases if c.get("enabled", True)]
         total = len(enabled)
         results = []
-        var_store: Dict = {}
+        use_shared = ctx is not None
+        # 共享模式下前置变量住在 ctx.var_store，本次调用用它的副本作局部变量池，
+        # 这样数据驱动的行与行之间不会串变量（第 1 行提取的 userId 不会漏进第 2 行）
+        var_store: Dict = dict(ctx.var_store) if use_shared else {}
         # 数据驱动：注入 CSV 行变量
         if extra_var_store:
             var_store.update(extra_var_store)
 
-        if proxy_url and "://" not in proxy_url:
-            proxy_url = "http://" + proxy_url
-        _proxy_kwargs = build_proxy_kwargs(proxy_url)
-        _transport = _make_transport(hosts_map, verify=False)
-        async with httpx.AsyncClient(transport=_transport, verify=False, timeout=30.0, **_proxy_kwargs) as client:
+        async with self._client_for(project, ctx) as client:
 
             # ── Step 1：执行前置用例（刷新 token 等全局变量）────────────────
-            if setup_cases:
+            # 共享 ctx 时前置只跑一次，否则数据驱动 500 行 = 500 次登录
+            if setup_cases and not (use_shared and ctx.setup_done):
                 logger.info(f"[setup] 开始执行 {len(setup_cases)} 个前置用例...")
                 await self._run_setup_cases(
-                    client, setup_cases, custom_scripts, var_store, progress_cb
+                    client, setup_cases, custom_scripts,
+                    ctx.var_store if use_shared else var_store, progress_cb
                 )
+                if use_shared:
+                    ctx.setup_done = True
+                    # 前置产出的 token 等共享变量同步给本次调用（局部变量仍保持副本）
+                    var_store = {**ctx.var_store, **var_store}
                 # 前置用例执行完立即持久化全局变量，确保后续用例能读到最新值
                 await flush_global_vars(source_project=project_name)
 
             # ── Step 2：执行正式用例 ─────────────────────────────────────────
+            # 本批已跑过的用例 id：给用例级前置做幂等，同一批里不重复造数据。
+            # 只记通过的，失败的前置没把状态造出来，下一条依赖它的用例该再跑一次
+            ran_ids: set = set()
             for i, case in enumerate(enabled):
+                # 用例级前置：只给这一条准备状态（如取消点赞前先点赞），不拖累同批其它用例
+                setup_results = await self.ensure_case_setup(
+                    client, case, custom_scripts, var_store, progress_cb, done_ids=ran_ids
+                )
                 result = await self._run_case(
                     client, base_url, case, auth_headers, global_headers,
                     var_store=var_store, custom_scripts=custom_scripts,
                     project_name=project_name,
                 )
+                if setup_results:
+                    result["setup_results"] = setup_results
+                if result.get("status") == "passed" and case.get("id"):
+                    ran_ids.add(case.get("id"))
 
                 # ── Step 3：鉴权失败自动重试（仅一次）──────────────────────
                 if result.get("status") == "failed" and \
@@ -280,9 +435,13 @@ class ApiExecutor:
                             "reason": "token 已过期，正在刷新...",
                         })
                     await self._run_setup_cases(
-                        client, setup_cases, custom_scripts, var_store, progress_cb
+                        client, setup_cases, custom_scripts,
+                        ctx.var_store if use_shared else var_store, progress_cb
                     )
                     await flush_global_vars(source_project=project_name)
+                    if use_shared:
+                        # 只覆盖前置刷新的那部分，不丢弃本批次已提取的局部变量
+                        var_store.update(ctx.var_store)
                     result = await self._run_case(
                         client, base_url, case, auth_headers, global_headers,
                         var_store=var_store, custom_scripts=custom_scripts,
@@ -302,7 +461,9 @@ class ApiExecutor:
                         "var_store": dict(var_store),
                     })
 
-        await flush_global_vars(source_project=project_name)
+        # 共享 ctx 时由 shared_context 退出统一下库，避免数据驱动每行全量写一次
+        if not use_shared:
+            await flush_global_vars(source_project=project_name)
 
         passed = sum(1 for r in results if r["status"] == "passed")
         failed = len(results) - passed
@@ -327,8 +488,13 @@ class ApiExecutor:
     ) -> Dict:
         t0 = time.time()
         method = (case.get("method") or "GET").upper()
-        path = case.get("path") or "/"
-        url = base_url + path
+        # path 与 base_url 同样支持 {{var:xx}}：否则 /users/{{var:uid}} 这类 RESTful
+        # 写法永远拼不上，CSV 参数化就只能覆盖 query 和 body。
+        # 注意整个值就是一个占位符时 resolve_str 会做 JSON 类型推断（可能返回 int），
+        # 以故必须 _as_str 统一转字符串再拼接。
+        _path = _as_str(resolve_str(case.get("path") or "/", var_store, custom_scripts), "/")
+        _base = _as_str(resolve_str(base_url, var_store, custom_scripts), "")
+        url = _base + _path
 
         # 用例级超时：timeout_ms 字段覆盖 client 默认值
         case_timeout = case.get("timeout_ms")
@@ -353,22 +519,73 @@ class ApiExecutor:
 
         headers = {**global_headers, **auth_headers, **case_headers}
         no_body = method in ("GET", "DELETE")
+        poll_info: Optional[Dict] = None   # 轮询等待结果（未配置则保持 None）
 
         req_kwargs: dict = {"headers": headers, "params": params}
-        if not no_body:
+        # multipart 要读附件字节（可能失败），放到 try 里组装，失败时当成用例执行错误而不是 500
+        if not no_body and body_type != "multipart":
             if body_type == "form" and body:
                 req_kwargs["data"] = body
             elif body_type == "raw" and body_raw:
-                req_kwargs["content"] = body_raw.encode("utf-8") if isinstance(body_raw, str) else body_raw
-                # 不覆盖 Content-Type，优先使用用例 headers 中已设置的值
-            elif body_type == "json" and body:
+                if not _is_file_ref(body_raw):
+                    req_kwargs["content"] = body_raw.encode("utf-8") if isinstance(body_raw, str) else body_raw
+                    # 不覆盖 Content-Type，优先使用用例 headers 中已设置的值
+            elif body_type == "json" and body is not None:
+                # 必须用 `is not None` 而非真值判断：用户显式配的空对象 body {} 是 falsy，
+                # 旧写法会整段跳过 → POST 带着 content-type: application/json 却发空 body，
+                # 后端 JSON 体校验报「参数非法」(code=1)。显式发 {} 才是用户想要的。
                 req_kwargs["json"] = body
 
         try:
+            if not no_body and body_type == "raw" and body_raw and _is_file_ref(body_raw):
+                # 整个 raw body 就是一个文件引用（{{file_bytes(1024)}} 或 CSV 的 file 列）：
+                # 不把引用本身当文本发出去，而是现取字节，专门用于测请求体大小边界
+                from skills.attachment_store import resolve_file
+                _name, _bytes, _mime = await resolve_file(body_raw)
+                req_kwargs["content"] = _bytes
+
+            if not no_body and body_type == "multipart":
+                data_fields, file_fields = await self._build_multipart(body)
+                # boundary 必须交给 httpx 生成：手动带上 Content-Type 会让服务端找不到分界，
+                # 整个请求体直接报废，而且报错长得像“参数未收到”，很难查
+                for _h in [k for k in headers if isinstance(k, str) and k.lower() == "content-type"]:
+                    headers.pop(_h, None)
+                if data_fields:
+                    req_kwargs["data"] = data_fields
+                if file_fields:
+                    req_kwargs["files"] = file_fields
+
             req_kwargs_final = {**req_kwargs}
             if _timeout is not None:
                 req_kwargs_final["timeout"] = _timeout
             resp = await client.request(method, url, **req_kwargs_final)
+
+            # ── 轮询等待（异步任务"创建→查询结果"接口对）───────────────────
+            # 第1个接口只返回 taskId + status:running，任务真正跑完要几秒；
+            # 第2个接口若紧跟其后发起，抓到的还是 running（长得像第1个接口）。
+            # 配了 poll_config 就按 interval 重发同一请求，直到条件满足或超时，
+            # 让报告拿到任务完成后的真实结果（content/usage 等）。
+            poll_cfg = case.get("poll_config") or {}
+            if (poll_cfg.get("path") or "").strip():
+                interval = max(0.2, int(poll_cfg.get("interval_ms") or 1500) / 1000.0)
+                max_wait = max(interval, int(poll_cfg.get("max_wait_ms") or 30000) / 1000.0)
+                deadline = time.time() + max_wait
+                attempts = 1
+                while not self._poll_condition_met(resp, poll_cfg):
+                    if time.time() >= deadline:
+                        break
+                    await asyncio.sleep(interval)
+                    resp = await client.request(method, url, **req_kwargs_final)
+                    attempts += 1
+                satisfied = self._poll_condition_met(resp, poll_cfg)
+                poll_info = {
+                    "attempts": attempts,
+                    "satisfied": satisfied,
+                    "path": poll_cfg.get("path"),
+                    "expect": poll_cfg.get("expect"),
+                    "max_wait_ms": int(max_wait * 1000),
+                }
+
             duration_ms = int((time.time() - t0) * 1000)
             assertion_results = self._run_assertions(resp, duration_ms, case.get("assertions") or [])
             passed = all(a["passed"] for a in assertion_results)
@@ -397,12 +614,29 @@ class ApiExecutor:
                         error_parts.append(f"json_path{prefix}: {mt} 失败 实际 {a.get('actual')}")
                     else:
                         error_parts.append(f"json_path{prefix}: 期望 {a.get('expected')} 实际 {a.get('actual')}")
+                elif t == "header":
+                    if err:
+                        error_parts.append(f"响应头 {a.get('name')}: {err}")
+                    else:
+                        error_parts.append(f"响应头 {a.get('name')} 期望 {a.get('expected')} 实际 {a.get('actual')}")
+                elif t == "response_size":
+                    error_parts.append(
+                        f"响应体大小 期望 {a.get('op', '<=')} {a.get('expected')} 字节 实际 {a.get('actual_bytes')} 字节"
+                    )
                 else:
                     if err:
                         error_parts.append(f"{t} 异常: {err}")
                     else:
                         error_parts.append(f"{t}: 期望 {a.get('expected')} 实际 {a.get('actual', a.get('actual_ms', ''))}")
             error_msg = "; ".join(error_parts) if error_parts else ""
+            # 轮询到超时仍未满足条件：明确告知，否则报告里又是 running，
+            # 用户会误以为"和第1个接口串了"
+            if poll_info is not None and not poll_info["satisfied"]:
+                timeout_note = (
+                    f"轮询超时：等待 {poll_info['max_wait_ms']}ms（共请求 {poll_info['attempts']} 次）后 "
+                    f"{poll_info['path']} 仍未达到期望值 {poll_info['expect']!r}"
+                )
+                error_msg = f"{error_msg}; {timeout_note}" if error_msg else timeout_note
             # ── 变量提取（支持 scope: local / global） ───────────────────────
             extracted_vars: Dict = {}
             for ve in (case.get("var_extracts") or []):
@@ -437,7 +671,8 @@ class ApiExecutor:
                 "assertions": assertion_results,
                 "error": error_msg,
                 "extracted_vars": extracted_vars,
-                "response_preview": resp.text[:800] if resp.text else "",
+                "response_preview": self._preview_of(resp),
+                "poll": poll_info,
             }
         except Exception as e:
             return {
@@ -454,6 +689,81 @@ class ApiExecutor:
                 "error": str(e),
             }
 
+    async def _build_multipart(self, body: Any):
+        """把 multipart 用例的 body 拆成 (普通字段, 文件字段)。
+
+        写文件的两种途径：
+          {"字段": {"__file__": "att:3", "filename": "x.pdf"}}   用例编辑器里的附件选择器
+          {"字段": "att:3"} / {"字段": "gen:1048576"}              纯字符串引用，
+              CSV 的 doc:file 列和 {{file_bytes(1024)}} 解析后就是这种形态，每行能带不同文件
+        都不需要给 api_cases 加新列：body 仍是普通 JSON。
+        """
+        import json as _json
+        from skills.attachment_store import is_file_ref as _ref, resolve_file
+
+        if body is None or body == {}:
+            return {}, {}
+        if not isinstance(body, dict):
+            raise ValueError("multipart 请求体必须是「字段名 → 值」的键值结构")
+
+        data_fields, file_fields = {}, {}
+        for key, val in body.items():
+            is_obj = isinstance(val, dict) and "__file__" in val
+            ref = val.get("__file__") if is_obj else (val if _ref(val) else None)
+            if ref is None:
+                if isinstance(val, (dict, list)):
+                    # 结构化值在 multipart 里只能按文本发，转 JSON 字符串保留可读性
+                    data_fields[key] = _json.dumps(val, ensure_ascii=False)
+                else:
+                    data_fields[key] = "" if val is None else (
+                        val if isinstance(val, str) else str(val))
+                continue
+            over_name = val.get("filename", "") if is_obj else ""
+            over_mime = val.get("content_type", "") if is_obj else ""
+            try:
+                filename, raw, mime = await resolve_file(ref, over_name, over_mime)
+            except ValueError as e:
+                # 带上字段名：一个 body 里四个文件字段，光说“引用无效”无从查起
+                raise ValueError(f"字段「{key}」{e}")
+            data_fields.pop(key, None)
+            file_fields[key] = (filename, raw, mime)
+        return data_fields, file_fields
+
+    # 只有文本类响应才值得写预览；二进制进报告 JSON 只会把库撑大
+    _TEXTISH_TYPES = ("text/", "json", "xml", "html", "javascript", "csv",
+                      "urlencoded", "yaml", "xhtml")
+
+    def _preview_of(self, resp) -> str:
+        """生成写入报告/response_preview 的文本摘要，二进制只留元信息。"""
+        ctype = ""
+        try:
+            got = resp.headers.get("content-type", "")
+            ctype = got if isinstance(got, str) else ""
+        except Exception:
+            ctype = ""
+        low = ctype.lower()
+        if low and not any(k in low for k in self._TEXTISH_TYPES):
+            try:
+                size = len(resp.content)
+            except Exception:
+                size = -1
+            return (f"[二进制响应 · {ctype} · "
+                    f"{size if size >= 0 else '未知'} 字节，未写入报告]")
+        try:
+            text = resp.text
+        except Exception:
+            # 声明是文本但实际解不开（如 GBK 页面标了 utf-8）
+            return "[响应文本解码失败，已省略]"
+        if not isinstance(text, str):
+            return ""
+        # 预览上限：需要完整展示响应内容，因此放得很宽（200K 字符，约等于 200KB 文本），
+        # 覆盖绝大多数真实接口响应（含长 content 正文）都能整段入库、前端完整显示；
+        # 仅对病态超大文本（二进制已被前面拦掉）做兜底截断，避免报告 JSON 无限膨胀
+        _PREVIEW_LIMIT = 200000
+        if len(text) > _PREVIEW_LIMIT:
+            return text[:_PREVIEW_LIMIT] + "…（响应过长，预览已截断）"
+        return text
+
     def _run_assertions(self, resp, duration_ms: int, assertions: List[Dict]) -> List[Dict]:
         results = []
         for a in assertions:
@@ -467,6 +777,10 @@ class ApiExecutor:
             elif t == "response_time":
                 max_ms = a.get("max_ms", 3000)
                 results.append({"type": t, "max_ms": max_ms, "actual_ms": duration_ms, "passed": duration_ms <= max_ms})
+            elif t == "header":
+                results.append(self._eval_header(resp, a))
+            elif t == "response_size":
+                results.append(self._eval_response_size(resp, a))
         if not results:
             passed = 200 <= resp.status_code < 300
             results.append({"type": "status_code", "expected": "2xx", "actual": resp.status_code, "passed": passed})
@@ -556,6 +870,78 @@ class ApiExecutor:
             passed = self._flexible_equal(actual, expected)
             return {**base, "passed": passed, "actual": actual}
 
+    def _eval_header(self, resp, a: Dict) -> Dict:
+        """响应头断言：支持 equals / contains / exists / not_exists / regex。
+
+        header 名大小写不敏感（HTTP 语义），httpx 的 Headers 已处理。
+        典型用途：下载接口返不返 Content-Disposition、上传接口是不是真的
+        application/json 而不是 200 + HTML 错误页。
+        """
+        import re as _re
+        name = str(a.get("name") or a.get("path") or "").strip()
+        expected = a.get("expected")
+        match_type = a.get("match_type") or "equals"
+        base = {"type": "header", "name": name, "path": name,
+                "match_type": match_type, "expected": expected}
+        if not name:
+            return {**base, "passed": False, "actual": None, "error": "未填写响应头名称"}
+        try:
+            actual = resp.headers.get(name)
+        except Exception as e:
+            return {**base, "passed": False, "actual": None, "error": str(e)}
+
+        if match_type == "exists":
+            ok = actual is not None
+            return {**base, "passed": ok, "actual": actual,
+                    "error": "" if ok else f"响应头 {name} 不存在"}
+        if match_type == "not_exists":
+            return {**base, "passed": actual is None, "actual": actual,
+                    "error": "" if actual is None else f"响应头 {name} 存在：{actual}"}
+        if actual is None:
+            keys = []
+            try:
+                keys = list(resp.headers.keys())[:12]
+            except Exception:
+                pass
+            hint = f"响应头 {name} 不存在"
+            if keys:
+                hint += f"，实际返回的响应头：{keys}"
+            return {**base, "passed": False, "actual": None, "error": hint}
+
+        if match_type == "contains":
+            return {**base, "passed": str(expected).lower() in actual.lower(), "actual": actual}
+        if match_type == "regex":
+            try:
+                return {**base, "passed": bool(_re.search(str(expected), actual)), "actual": actual}
+            except _re.error as e:
+                return {**base, "passed": False, "actual": actual, "error": f"正则表达式错误: {e}"}
+        return {**base, "passed": self._flexible_equal(actual, expected), "actual": actual}
+
+    def _eval_response_size(self, resp, a: Dict) -> Dict:
+        """响应体大小断言（字节）：上传限流、空体、大文件下载回归最常用。"""
+        op = str(a.get("op") or "<=").strip()
+        expected = a.get("expected")
+        base = {"type": "response_size", "op": op, "expected": expected}
+        try:
+            content = resp.content
+            size = len(content) if isinstance(content, (bytes, bytearray)) else len(str(content or ""))
+        except Exception:
+            try:
+                size = len((resp.text or "").encode("utf-8", "ignore"))
+            except Exception as e:
+                return {**base, "passed": False, "actual_bytes": None, "actual": None, "error": str(e)}
+        try:
+            target = float(expected)
+        except (TypeError, ValueError):
+            return {**base, "passed": False, "actual_bytes": size, "actual": size,
+                    "error": f"期望值不是数字：{expected}"}
+        ops = {"<=": size <= target, "<": size < target, ">=": size >= target,
+               ">": size > target, "==": size == target, "!=": size != target}
+        if op not in ops:
+            return {**base, "passed": False, "actual_bytes": size, "actual": size,
+                    "error": f"不支持的比较符 {op}，可用 <= < >= > == !="}
+        return {**base, "passed": ops[op], "actual_bytes": size, "actual": size}
+
     def _flexible_equal(self, actual: Any, expected: Any) -> bool:
         """宽松比较：先精确匹配，再尝试字符串/数值转换，兼容 UI 字符串输入与 JSON 数值/布尔的比较。"""
         if actual == expected:
@@ -568,6 +954,29 @@ class ApiExecutor:
             return float(actual) == float(expected)
         except (ValueError, TypeError):
             return False
+
+    def _poll_condition_met(self, resp, poll_cfg: Dict) -> bool:
+        """判定轮询条件是否满足：从响应 JSON 取 path，按 mode 与 expect 比较。
+        解析失败/字段缺失一律视为未满足（继续轮询直到超时）。"""
+        path = (poll_cfg.get("path") or "").strip()
+        if not path:
+            return True
+        mode = (poll_cfg.get("mode") or "equals").strip()
+        expect = poll_cfg.get("expect")
+        try:
+            actual = self._jsonpath_get(resp.json(), path)
+        except Exception:
+            return False
+        if mode == "exists":
+            return actual is not None
+        if mode == "not_empty":
+            return actual not in (None, "", [], {}, 0)
+        if mode == "contains":
+            return str(expect) in str(actual)
+        # equals：对 bool/数字做宽松字符串比较（"done"==done、true=="True" 等）
+        if isinstance(actual, bool) or isinstance(expect, bool):
+            return str(actual).lower() == str(expect).lower()
+        return str(actual) == str(expect)
 
     def _jsonpath_get(self, data: Any, path: str) -> Any:
         parts = path.lstrip("$").lstrip(".").split(".")

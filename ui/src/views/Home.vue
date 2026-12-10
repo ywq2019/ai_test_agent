@@ -52,160 +52,7 @@
         </div>
       </div>
 
-      <!-- ══════════════════════════════════════模块二：WebUI 自动化 ═══════════════════════════════════════ -->
-      <div class="module-section">
-        <div class="module-header header-blue">
-          <div class="module-header-left">
-            <div class="module-badge badge-blue"><el-icon size="18"><Monitor /></el-icon></div>
-            <div>
-              <div class="module-title">WebUI 自动化</div>
-              <div class="module-subtitle">AI 场景规划 · 有头浏览器录制 · 步骤健壮化 · 可视化步骤编辑器 · 多浏览器并行执行 · 来源标签 · 场景覆盖视图</div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 模块概览统计 -->
-        <div class="stat-row-inline">
-          <div class="stat-mini" @click="$router.push('/tasks')">
-            <span class="stat-mini-num">{{ taskStore.taskCount }}</span>
-            <span class="stat-mini-lbl">测试任务</span>
-          </div>
-          <div class="stat-mini-divider"></div>
-          <div class="stat-mini" @click="$router.push('/cases')">
-            <span class="stat-mini-num">{{ taskStore.totalCaseCount }}</span>
-            <span class="stat-mini-lbl">WebUI 用例</span>
-          </div>
-          <div class="stat-mini-divider"></div>
-          <div class="stat-mini" @click="$router.push('/execution')">
-            <span class="stat-mini-num">{{ recordedCount }}</span>
-            <span class="stat-mini-lbl">录制用例</span>
-          </div>
-          <div class="stat-mini-divider"></div>
-          <div class="stat-mini" @click="$router.push('/reports')">
-            <span class="stat-mini-num">{{ reportCount }}</span>
-            <span class="stat-mini-lbl">测试报告</span>
-          </div>
-        </div>
-
-        <div class="module-body">
-          <!-- 工作流 -->
-          <div class="sub-card">
-            <div class="sub-card-title">工作流程</div>
-            <div class="flow-steps">
-              <div class="flow-step">
-                <div class="flow-num fn-1">1</div>
-                <div class="flow-body">
-                  <div class="flow-title">新建任务</div>
-                  <div class="flow-desc">填写目标 URL，抓取页面元素</div>
-                </div>
-              </div>
-              <div class="flow-arrow"><el-icon><ArrowRight /></el-icon></div>
-              <div class="flow-step">
-                <div class="flow-num fn-2">2</div>
-                <div class="flow-body">
-                  <div class="flow-title">AI 规划场景</div>
-                  <div class="flow-desc">5 个维度自动规划 · 一键启动录制</div>
-                </div>
-              </div>
-              <div class="flow-arrow"><el-icon><ArrowRight /></el-icon></div>
-              <div class="flow-step">
-                <div class="flow-num fn-3">3</div>
-                <div class="flow-body">
-                  <div class="flow-title">录制 & 健壮化</div>
-                  <div class="flow-desc">真实操作录制 · AI 补全断言 · Selector 多候选评级 · 步骤可视化编辑</div>
-                </div>
-              </div>
-              <div class="flow-arrow"><el-icon><ArrowRight /></el-icon></div>
-              <div class="flow-step">
-                <div class="flow-num fn-4">4</div>
-                <div class="flow-body">
-                  <div class="flow-title">执行 & 报告</div>
-                  <div class="flow-desc">多浏览器并行 · 截图 · PDF · 失败修正</div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 子模块入口 + 最近任务 -->
-          <el-row :gutter="16" style="margin-top:12px">
-            <el-col :span="16">
-              <div class="sub-card" style="margin-bottom:12px">
-                <div class="sub-card-title">核心能力</div>
-                <div class="feature-list">
-                  <div class="feature-item"><div class="feature-dot" style="background:#409eff"></div><span>AI 场景规划 — 5 个落地维度（核心流程/表单验证/增删改/筛选/异常反馈）自动生成录制场景，支持追加与重新规划</span></div>
-                  <div class="feature-item"><div class="feature-dot" style="background:#67c23a"></div><span>录制健壮化 — Selector A/B/C/D 稳定性评级 + 多候选列表 + 关键操作后自动插入 wait/assert，执行失败率显著降低</span></div>
-                  <div class="feature-item"><div class="feature-dot" style="background:#9254de"></div><span>可视化步骤编辑器 — 行内编辑 action/selector/value/expected，D 级 selector 标红提示，点击胶囊一键切换备选</span></div>
-                  <div class="feature-item"><div class="feature-dot" style="background:#e6a23c"></div><span>来源标签 — 用例列表标注 🎬录制 / 🤖AI / ✏️手动来源，AI 生成且失败自动出现「重录」快捷按钮</span></div>
-                  <div class="feature-item"><div class="feature-dot" style="background:#36cfc9"></div><span>多浏览器并行 — Chromium / Firefox / WebKit 同步执行，矩阵报告对比；场景覆盖 Tab 实时追踪覆盖进度</span></div>
-                  <div class="feature-item"><div class="feature-dot" style="background:#f56c6c"></div><span>元素别名库 — 常用元素命名为别名，@ 触发补全，selector 变更只改一处全部生效</span></div>
-                </div>
-              </div>
-              <div class="action-grid-2">
-                <div class="action-item" @click="$router.push('/tasks')">
-                  <div class="action-icon ai-blue"><el-icon size="18"><FolderOpened /></el-icon></div>
-                  <div class="action-info">
-                    <div class="action-name">任务管理</div>
-                    <div class="action-desc">新建任务 · 抓取页面元素</div>
-                  </div>
-                  <el-icon class="action-go"><ArrowRight /></el-icon>
-                </div>
-                <div class="action-item" @click="$router.push('/cases')">
-                  <div class="action-icon ai-green"><el-icon size="18"><Document /></el-icon></div>
-                  <div class="action-info">
-                    <div class="action-name">用例管理</div>
-                    <div class="action-desc">AI 规划场景 · 录制用例 · 步骤编辑器 · 场景覆盖</div>
-                  </div>
-                  <el-icon class="action-go"><ArrowRight /></el-icon>
-                </div>
-                <div class="action-item" @click="$router.push('/execution')">
-                  <div class="action-icon ai-orange"><el-icon size="18"><VideoPlay /></el-icon></div>
-                  <div class="action-info">
-                    <div class="action-name">执行 & 报告</div>
-                    <div class="action-desc">执行全部 · 多浏览器并行 · 实时进度 · 历史记录</div>
-                  </div>
-                  <el-icon class="action-go"><ArrowRight /></el-icon>
-                </div>
-                <div class="action-item" @click="$router.push('/reports')">
-                  <div class="action-icon ai-purple"><el-icon size="18"><DataAnalysis /></el-icon></div>
-                  <div class="action-info">
-                    <div class="action-name">测试报告</div>
-                    <div class="action-desc">分浏览器报告 · 截图 · PDF</div>
-                  </div>
-                  <el-icon class="action-go"><ArrowRight /></el-icon>
-                </div>
-              </div>
-            </el-col>
-            <el-col :span="8">
-              <div class="sub-card full-height">
-                <div class="sub-card-title row-between">
-                  <span>最近任务</span>
-                  <el-button link size="small" @click="$router.push('/tasks')">全部</el-button>
-                </div>
-                <div v-if="recentTasks.length === 0" class="empty-wrap">
-                  <el-empty description="暂无任务" :image-size="54" />
-                </div>
-                <div v-else class="recent-list">
-                  <div v-for="task in recentTasks" :key="task.id" class="recent-item"
-                    @click="$router.push({ name: 'Cases', query: { taskId: task.id } })">
-                    <div class="recent-dot"></div>
-                    <div class="recent-body">
-                      <div class="recent-name">{{ task.name }}</div>
-                      <div class="recent-meta">
-                        <el-tag size="small" effect="plain" class="recent-tag">{{ browserLabel(task.browser) }}</el-tag>
-                        <span class="recent-time">{{ formatDate(task.updated_at || task.created_at) }}</span>
-                      </div>
-                    </div>
-                    <el-button link size="small" type="primary"
-                      @click.stop="$router.push({ name: 'Execution', query: { taskId: task.id } })">执行</el-button>
-                  </div>
-                </div>
-              </div>
-            </el-col>
-          </el-row>
-        </div>
-      </div>
-
-      <!-- ══════════════════════════════════════模块三：接口自动化 ═══════════════════════════════════════ -->
+      <!-- ══════════════════════════════════════模块二：接口自动化 ═══════════════════════════════════════ -->
       <div class="module-section">
         <div class="module-header header-teal">
           <div class="module-header-left">
@@ -282,7 +129,7 @@
         </div>
       </div>
 
-      <!-- ══════════════════════════════════════模块四：系统设置 ═══════════════════════════════════════ -->
+      <!-- ══════════════════════════════════════模块三：系统设置 ═══════════════════════════════════════ -->
       <div class="module-section">
         <div class="module-header header-gray">
           <div class="module-header-left">
@@ -329,58 +176,21 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
-import { useTaskStore } from '../stores/task'
+import { ref, onMounted, watch } from 'vue'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useAuthStore } from '../stores/auth'
 import WorkspaceRequired from '../components/WorkspaceRequired.vue'
-import api, { reportApi, aiCaseApi } from '../api/index'
+import api, { aiCaseApi } from '../api/index'
 
-const taskStore = useTaskStore()
 const wsStore   = useWorkspaceStore()
 const auth      = useAuthStore()
 
-const reportCount   = ref(0)
-const recordedCount = ref(0)
 const apiProjectCount = ref(0)
 const planCount       = ref(0)
 const aiCaseCount     = ref(0)
 
-const recentTasks = computed(() => taskStore.tasks.slice(0, 6))
-
-const browserLabel = (b) =>
-  ({ chromium: 'Chromium', firefox: 'Firefox', webkit: 'WebKit' }[b] || b || 'Chromium')
-
-const formatDate = (d) => {
-  if (!d) return ''
-  try {
-    const str = String(d)
-    const date = new Date(str.includes('Z') || str.includes('+') ? str : str + 'Z')
-    if (isNaN(date.getTime())) return ''
-    const now = new Date()
-    const isToday = date.toDateString() === now.toDateString()
-    const hhmm = `${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`
-    return isToday ? hhmm : `${date.getMonth() + 1}/${date.getDate()} ${hhmm}`
-  } catch { return '' }
-}
-
 async function loadData() {
   if (auth.role !== 'admin' && !wsStore.currentId) return
-  await Promise.all([
-    taskStore.fetchTasks(wsStore.currentId),
-    taskStore.fetchTotalCaseCount(wsStore.currentId),
-  ])
-  // WebUI 报告数量
-  try {
-    const reports = await reportApi.list(wsStore.currentId)
-    reportCount.value = Array.isArray(reports) ? reports.length : 0
-  } catch { reportCount.value = 0 }
-  // 录制用例数量
-  try {
-    const statsParams = wsStore.currentId ? { workspace_id: wsStore.currentId } : {}
-    const statsRes = await api.get('/stats', { params: statsParams })
-    recordedCount.value = statsRes?.recorded_count ?? 0
-  } catch { recordedCount.value = 0 }
   // 接口项目数量
   try {
     const projects = await api.get('/api-test/projects', { params: wsStore.currentId ? { workspace_id: wsStore.currentId } : {} })

@@ -1,0 +1,15 @@
+# api-call-generator 元数据
+# applies_to=api_case_generation 使其方法论通过 case_skill_bridge 注入「接口自动化 → AI 生成用例」
+name: api-call-generator
+version: "1.0.0"
+category: "api-testing"
+description: "HTTP 请求构造与响应处理规范：方法语义、鉴权形态、Content-Type 与 body 一致性、参数编码、断言分层"
+
+# 原始技能出处（只读参考，方法论已蒸馏到 methodology.md）
+source: "D:\\TestAi_CN\\.trae\\skills\\api-call-generator"
+
+# 生成桥接配置（被 skills/case_skill_bridge.py 读取）
+applies_to: api_case_generation
+stage: api_case_design      # 作用于「场景 → 具体用例与断言」阶段
+order: 20                   # 位于 api-test-skill(10) 之后：先定测什么，再定怎么构造请求
+enabled: true

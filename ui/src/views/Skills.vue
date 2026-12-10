@@ -71,6 +71,17 @@
       </el-col>
     </el-row>
 
+    <!-- 用例生成技能说明 -->
+    <el-alert
+      v-if="genSkillCount > 0"
+      type="info"
+      :closable="false"
+      show-icon
+      style="margin-bottom:14px;"
+      title="标记为「用例生成 / 接口生成」的技能会把方法论注入 AI 生成流程（功能用例与接口用例两条链路），开关写回服务端 metadata.yaml，对所有人生成结果生效"
+      :description="genAppliedText"
+    />
+
     <!-- 技能卡片网格 -->
     <div v-loading="loading" class="skills-grid">
       <div
@@ -89,12 +100,20 @@
             <div class="skill-meta">
               <el-tag :type="getCategoryType(skill.category)" size="small">{{ skill.category }}</el-tag>
               <el-tag type="info" size="small">v{{ skill.version }}</el-tag>
+              <el-tag
+                v-if="genInfo(skill.name)"
+                :type="genInfo(skill.name).active ? 'warning' : 'danger'"
+                size="small"
+              >
+                {{ genTagText(genInfo(skill.name)) }}
+              </el-tag>
             </div>
           </div>
           <el-switch
             :model-value="!isDisabled(skill.name)"
             size="small"
             class="skill-switch"
+            :loading="savingSkill === skill.name"
             @change="(val) => toggleEnabled(skill.name, val)"
           />
         </div>
@@ -166,6 +185,16 @@
                 <el-tag :type="isDisabled(currentSkill.name) ? 'danger' : 'success'">
                   {{ isDisabled(currentSkill.name) ? '已禁用' : '已启用' }}
                 </el-tag>
+              </el-descriptions-item>
+              <el-descriptions-item v-if="genInfo(currentSkill.name)" label="用例生成" :span="2">
+                <el-tag type="warning" size="small">
+                  {{ genTagText(genInfo(currentSkill.name)) }}·排序
+                  {{ genInfo(currentSkill.name).order }}
+                </el-tag>
+                <span style="margin-left:8px;color:#909399;font-size:12px;">
+                  方法论 {{ genInfo(currentSkill.name).methodology_chars }} 字，
+                  {{ genInfo(currentSkill.name).active ? '已注入生成提示词' : '未生效（缺 methodology.md 或阶段配置异常）' }}
+                </span>
               </el-descriptions-item>
               <el-descriptions-item label="描述" :span="2">{{ currentSkill.description }}</el-descriptions-item>
               <el-descriptions-item label="文件路径" :span="2">
@@ -330,6 +359,50 @@ const searchText = ref('')
 const filterCategory = ref('')
 const disabledSkills = ref(new Set(JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')))
 
+// 作用于 AI 用例生成的技能：启用状态以后端 metadata.yaml 为准（开关会真正影响生成）
+const genSkills = ref([])
+const genApplied = ref({})
+const savingSkill = ref('')
+const STAGE_LABELS = {
+  module_extraction: '需求拆解', case_generation: '用例设计',
+  api_scope: '接口分组', api_scene_planning: '场景规划', api_case_design: '用例与断言',
+}
+
+// 两条生成链路各自的查询/启停端点：功能用例走 ai-cases，接口用例走 api-test
+const GEN_ENDPOINT = {
+  ai_case_generation: { list: '/ai-cases/generation-skills', put: '/ai-cases/generation-skills/', label: '用例生成' },
+  api_case_generation: { list: '/api-test/generation-skills', put: '/api-test/generation-skills/', label: '接口生成' },
+}
+const DEFAULT_APPLIES_TO = 'ai_case_generation'
+// 顶部说明按固定顺序逐阶段列出实际生效的技能（未提供的链路不显示）
+const GEN_STAGE_ORDER = ['module_extraction', 'case_generation', 'api_scope', 'api_scene_planning', 'api_case_design']
+
+// 目录名（test_case_pro_max）与 SKILL.md 声明名（test-case-pro-max）都映射到同一条目
+const genMap = computed(() => {
+  const m = {}
+  for (const g of genSkills.value) {
+    m[g.name] = g
+    if (g.display_name) m[g.display_name] = g
+  }
+  return m
+})
+const genInfo = (name) => (name && genMap.value[name]) || null
+const genSkillCount = computed(() => genSkills.value.length)
+const stageLabel = (stage) => STAGE_LABELS[stage] || stage
+const genTagText = (g) => `${(GEN_ENDPOINT[g?.applies_to] || GEN_ENDPOINT[DEFAULT_APPLIES_TO]).label}·${stageLabel(g?.stage)}`
+const appliedOf = (stage) => {
+  const list = genApplied.value[stage] || []
+  return list.length ? list.join('、') : '（无）'
+}
+const genAppliedText = computed(() => {
+  // 只列「已有技能注册」或「当前确实生效」的阶段，避免把从未配过的阶段标成（无）干扰阅读
+  const declared = new Set(genSkills.value.map(s => s.stage))
+  const parts = GEN_STAGE_ORDER
+    .filter((s) => s in genApplied.value && (genApplied.value[s]?.length || declared.has(s)))
+    .map((s) => `${STAGE_LABELS[s]} ${appliedOf(s)}`)
+  return parts.length ? `当前实际生效：${parts.join('，')}` : ''
+})
+
 const showDetailDialog = ref(false)
 const showFilesDialog = ref(false)
 const showExecuteDialog = ref(false)
@@ -368,10 +441,36 @@ const categoryCount = computed(() => allCategories.value.length)
 const docFormatsCount = computed(() => skills.value.some(s => s.category === 'document-parsing') ? docFormats.length : 0)
 
 // ── 状态 ──────────────────────────────────────────────────────────────────
-const isDisabled = (name) => disabledSkills.value.has(name)
+const isDisabled = (name) => {
+  const g = genInfo(name)
+  if (g) return !g.enabled
+  return disabledSkills.value.has(name)
+}
 
-const toggleEnabled = (name, val) => {
+const toggleEnabled = async (name, val) => {
   if (!name) return
+  const g = genInfo(name)
+  if (g) {
+    // 生成类技能：启停写回服务端 metadata.yaml，下一次生成即刻生效
+    savingSkill.value = name
+    const target = g.applies_to || DEFAULT_APPLIES_TO
+    const cfg = GEN_ENDPOINT[target] || GEN_ENDPOINT[DEFAULT_APPLIES_TO]
+    try {
+      const res = await request.put(`${cfg.put}${g.name}`, { enabled: val })
+      // PUT 只返回本链路的清单，合并时保留另一链路的条目
+      genSkills.value = [
+        ...genSkills.value.filter(s => (s.applies_to || DEFAULT_APPLIES_TO) !== target),
+        ...(res.skills || []).map(s => ({ ...s, applies_to: s.applies_to || target })),
+      ]
+      genApplied.value = { ...genApplied.value, ...(res.applied || {}) }
+      ElMessage.success(res.message || '已更新技能启用状态')
+    } catch (err) {
+      ElMessage.error('更新失败: ' + (err.response?.data?.detail || err.message))
+    } finally {
+      savingSkill.value = ''
+    }
+    return
+  }
   const next = new Set(disabledSkills.value)
   if (val) next.delete(name)
   else next.add(name)
@@ -380,11 +479,38 @@ const toggleEnabled = (name, val) => {
 }
 
 // ── 数据加载 ──────────────────────────────────────────────────────────────
+// 两条生成链路的技能合并成一个列表展示：条目自带 applies_to，启停时据此选择端点
+const loadGenSkills = async () => {
+  const skills = []
+  const applied = {}
+  const failed = []
+  for (const [target, cfg] of Object.entries(GEN_ENDPOINT)) {
+    try {
+      const res = await request.get(cfg.list)
+      for (const s of (res.skills || [])) skills.push({ ...s, applies_to: s.applies_to || target })
+      Object.assign(applied, res.applied || {})
+    } catch (err) {
+      failed.push(cfg.label)
+    }
+  }
+  genSkills.value = skills
+  genApplied.value = applied
+  if (failed.length === Object.keys(GEN_ENDPOINT).length) {
+    // 拉取失败不阻塞技能列表，退化为本地开关（仅影响展示，不影响生成）
+    genSkills.value = []
+    genApplied.value = {}
+    ElMessage.warning('生成技能状态获取失败：' + failed.join('、'))
+  } else if (failed.length) {
+    ElMessage.warning(`${failed.join('、')} 链路的生成技能状态获取失败，列表可能不完整`)
+  }
+}
+
 const loadSkills = async () => {
   loading.value = true
   try {
     const res = await request.get('/skills')
     skills.value = res.skills || []
+    await loadGenSkills()
     ElMessage.success(`已加载 ${skills.value.length} 个技能`)
   } catch (err) {
     ElMessage.error('加载技能失败: ' + err.message)

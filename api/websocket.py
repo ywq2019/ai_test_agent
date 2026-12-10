@@ -51,53 +51,6 @@ async def websocket_endpoint(websocket: WebSocket):
                         "state": state
                     }, websocket)
 
-                elif message_type == "parse_page":
-                    url = message_data.get("url")
-                    browser = message_data.get("browser", "chromium")
-                    if url:
-                        elements = await uitest_agent.parse_page(url, browser)
-                        await ws_manager.send_personal_message({
-                            "type": "page_elements",
-                            "elements": elements,
-                            "count": len(elements)
-                        }, websocket)
-
-                elif message_type == "generate_cases":
-                    cases = await uitest_agent.generate_cases()
-                    await ws_manager.send_personal_message({
-                        "type": "cases_generated",
-                        "cases": cases,
-                        "count": len(cases)
-                    }, websocket)
-
-                elif message_type == "execute":
-                    results = await uitest_agent.execute_cases(
-                        case_ids=message_data.get("case_ids"),
-                        browser_type=message_data.get("browser", "chromium")
-                    )
-                    await ws_manager.send_personal_message({
-                        "type": "execution_completed",
-                        "results": results
-                    }, websocket)
-
-                elif message_type == "pause":
-                    uitest_agent.handle_command("暂停")
-                    await ws_manager.send_personal_message({
-                        "type": "paused"
-                    }, websocket)
-
-                elif message_type == "resume":
-                    uitest_agent.handle_command("继续")
-                    await ws_manager.send_personal_message({
-                        "type": "resumed"
-                    }, websocket)
-
-                elif message_type == "stop":
-                    uitest_agent.handle_command("停止")
-                    await ws_manager.send_personal_message({
-                        "type": "stopped"
-                    }, websocket)
-
                 else:
                     await ws_manager.send_personal_message({
                         "type": "error",

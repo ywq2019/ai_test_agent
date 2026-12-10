@@ -78,6 +78,10 @@ async def task_generate_ai_cases(
     document_path: Optional[str],
     content: Optional[str],
     formats: list,
+    images: Optional[list] = None,
+    auto_coverage_check: bool = True,
+    scope_instruction: Optional[str] = None,
+    gen_mode: str = "cases",
 ) -> dict:
     """
     ARQ 任务：AI 用例后台生成。
@@ -86,6 +90,8 @@ async def task_generate_ai_cases(
       - 任务持久化（进程重启不丢失）
       - 重试策略（max_tries=2）
       - 多 worker 横向扩展
+
+    images：需求图片路径，worker 与 API 进程需共享 uploads 目录才能读到。
     """
     from api.routes.ai_cases import _do_generate_bg
     await _do_generate_bg(
@@ -94,6 +100,10 @@ async def task_generate_ai_cases(
         document_path=document_path,
         content=content,
         formats=formats,
+        images=images,
+        auto_coverage_check=auto_coverage_check,
+        scope_instruction=scope_instruction,
+        gen_mode=gen_mode,
     )
     return {"record_id": record_id, "status": "done"}
 
@@ -115,27 +125,6 @@ async def task_execute_plan(
     from api.routes.test_plans import _execute_plan_bg
     await _execute_plan_bg(plan_id, callback_url=callback_url, executed_by=executed_by)
     return {"plan_id": plan_id, "status": "done"}
-
-
-async def task_run_execution(
-    ctx: dict,
-    report_id: int,
-    task_id: int,
-    task_name: str,
-    task_url: str,
-    case_dicts: list,
-    case_ids: Optional[list],
-    browser: str,
-    workspace_id: Optional[int],
-) -> dict:
-    """ARQ 任务：WebUI 用例执行。"""
-    from api.routes.webui import _run_execution_bg
-    await _run_execution_bg(
-        report_id=report_id, task_id=task_id, task_name=task_name,
-        task_url=task_url, case_dicts=case_dicts, case_ids=case_ids,
-        browser=browser, workspace_id=workspace_id,
-    )
-    return {"report_id": report_id, "status": "done"}
 
 
 # ── Worker 生命周期钩子 ────────────────────────────────────────────────────────
@@ -209,7 +198,6 @@ class WorkerSettings:
         task_generate_ai_cases,
         task_run_pentest,
         task_execute_plan,
-        task_run_execution,
     ]
 
     on_startup = on_worker_startup

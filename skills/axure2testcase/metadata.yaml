@@ -1,0 +1,12 @@
+# axure2testcase 元数据
+# applies_to=ai_case_generation 使其方法论通过 case_skill_bridge 注入 AI 用例生成
+name: axure2testcase
+version: "1.0.0"
+category: "test-generation"
+description: "原型/Axure→用例：需求分析前收敛测试范围与模块拆分方案（§8.6）"
+
+# ── 生成桥接配置（被 skills/case_skill_bridge.py 读取）──────────────────
+applies_to: ai_case_generation
+stage: module_extraction    # 作用于「需求 → 功能模块拆分」阶段
+order: 10                   # 位于 brainstorming(20) 之前：先做范围与页面流收敛
+enabled: true

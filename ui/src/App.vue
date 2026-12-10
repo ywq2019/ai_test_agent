@@ -1,7 +1,7 @@
 <template>
   <div id="app">
-    <!-- 登录页单独渲染，不带侧边栏 -->
-    <router-view v-if="route.name === 'Login'" />
+    <!-- 免登录页（登录页 / 报告分享页）单独渲染，不带侧边栏 -->
+    <router-view v-if="isPublicRoute" />
 
     <!-- 主布局 -->
     <el-container v-else class="layout-container">
@@ -42,30 +42,6 @@
             <el-menu-item index="/ai-cases">
               <el-icon><MagicStick /></el-icon>
               <span>AI 用例生成</span>
-            </el-menu-item>
-          </el-sub-menu>
-
-          <!-- WebUI 自动化（可折叠） -->
-          <el-sub-menu index="webui">
-            <template #title>
-              <el-icon><Monitor /></el-icon>
-              <span>WebUI 自动化</span>
-            </template>
-            <el-menu-item index="/tasks">
-              <el-icon><FolderOpened /></el-icon>
-              <span>任务管理</span>
-            </el-menu-item>
-            <el-menu-item index="/cases">
-              <el-icon><Document /></el-icon>
-              <span>用例管理</span>
-            </el-menu-item>
-            <el-menu-item index="/execution">
-              <el-icon><VideoPlay /></el-icon>
-              <span>测试执行</span>
-            </el-menu-item>
-            <el-menu-item index="/reports">
-              <el-icon><DataAnalysis /></el-icon>
-              <span>报告查看</span>
             </el-menu-item>
           </el-sub-menu>
 
@@ -179,9 +155,7 @@
 
         <el-main class="layout-main">
           <router-view v-slot="{ Component, route }">
-            <keep-alive :include="['Execution']">
-              <component :is="Component" :key="route.name" />
-            </keep-alive>
+            <component :is="Component" :key="route.name" />
           </router-view>
         </el-main>
       </el-container>
@@ -260,7 +234,6 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useTaskStore } from './stores/task'
 import { useAuthStore } from './stores/auth'
 import { useWorkspaceStore } from './stores/workspace'
 import { RefreshRight, Plus, Warning, Bell, Connection } from '@element-plus/icons-vue'
@@ -269,18 +242,22 @@ import { userApi } from './api'
 
 const route = useRoute()
 const router = useRouter()
-const taskStore = useTaskStore()
 const auth = useAuthStore()
 const wsStore = useWorkspaceStore()
 
+// 免登录路由判定。首屏那一下 route 可能还没解析完（meta 为空），
+// 所以同时看 location：否则分享页会先闪一下侧边栏框架。
+const isPublicRoute = computed(() =>
+  route.meta?.public === true || /^\/(login|share)(\/|$)/.test(window.location.pathname)
+)
+
 // ── 折叠菜单状态（localStorage 持久化）────────────────────────────────────────
 const MENU_STORAGE_KEY = 'menu_opened'
-const ALL_SUBMENUS = ['ai', 'webui', 'apitest', 'settings']
+const ALL_SUBMENUS = ['ai', 'apitest', 'settings']
 
 // 路由 → 所属子菜单 index 的映射
 const ROUTE_TO_SUBMENU = {
   '/ai-cases': 'ai',
-  '/tasks': 'webui', '/cases': 'webui', '/execution': 'webui', '/reports': 'webui',
   '/api-test': 'apitest', '/test-plan': 'apitest', '/pentest': 'apitest', '/mock': 'apitest',
   '/workspaces': 'settings', '/skills': 'settings', '/llm': 'settings',
 }
@@ -292,7 +269,7 @@ function loadOpenedMenus() {
   } catch {}
   // 默认：当前路由所在的子菜单展开，其余收起
   const cur = ROUTE_TO_SUBMENU[route.path]
-  return cur ? [cur] : ['webui']
+  return cur ? [cur] : ['ai']
 }
 
 const defaultOpenedMenus = ref(loadOpenedMenus())
@@ -412,10 +389,6 @@ const handleDeleteUser = async (row) => {
 const pageTitle = computed(() => {
   const titles = {
     '/': '首页',
-    '/tasks': '任务管理',
-    '/cases': '用例管理',
-    '/execution': '测试执行',
-    '/reports': '报告查看',
     '/ai-cases': 'AI用例生成',
     '/api-test': '接口测试',
     '/test-plan': '测试计划',
@@ -497,24 +470,12 @@ watch(() => wsStore.currentId, () => {
 
 const handleWebSocketMessage = (data) => {
   switch (data.type) {
-    case 'task_created':
-      taskStore.addTask(data.task)
-      pushNotify('任务', 'primary', `新任务「${data.task?.name || '未知'}」已创建`)
-      break
-    case 'execution_progress':
-      taskStore.updateExecutionProgress(data)
-      break
     case 'cases_generated':
-      taskStore.setCases(data.cases || [])
       if (data.source === 'api_test') {
         pushNotify('接口用例', 'success', `接口用例生成完成，共 ${data.case_count || 0} 条`)
       } else {
         pushNotify('用例', 'success', `${data.cases?.length || data.case_count || 0} 条 AI 用例已生成`)
       }
-      break
-    case 'report_generated':
-      taskStore.setReportPath(data.report_path)
-      pushNotify('报告', 'warning', `测试报告已生成，点击查看`)
       break
     case 'plan_done':
       pushNotify('计划', 'success', `测试计划「${data.plan_name || data.plan_id || ''}」执行完成，${data.passed || 0}/${data.total || 0} 通过`)
@@ -524,9 +485,6 @@ const handleWebSocketMessage = (data) => {
       break
     case 'document_parsed':
       pushNotify('解析', 'info', `文档解析完成（${data.page_count || 0} 页）`)
-      break
-    case 'page_parsed':
-      pushNotify('解析', 'info', `页面元素解析完成（${data.element_count || 0} 个元素）`)
       break
     case 'pentest_started':
       pushNotify('渗透', 'warning', `渗透扫描「${data.task_name || data.task_id}」已启动`)
@@ -544,8 +502,10 @@ const handleWebSocketMessage = (data) => {
 }
 
 onMounted(async () => {
-  // 登录页不执行初始化请求，避免 401 → 跳登录页 → 再次请求的死循环
-  if (route.name === 'Login') return
+  // 等首跳解析完，否则刚挂载时 route.meta 还是空的，下面的判定会错
+  await router.isReady()
+  // 免登录页面不执行初始化请求，避免 401 → 跳登录页 → 再次请求的死循环
+  if (route.meta?.public) return
   connectWebSocket()
   wsStore.restoreFromSession()
   await wsStore.fetchWorkspaces()
@@ -553,8 +513,6 @@ onMounted(async () => {
   if (auth.role !== 'admin' && !wsStore.currentId && wsStore.workspaces.length > 0) {
     wsStore.switchWorkspace(wsStore.workspaces[0].id)
   }
-  // workspace 就绪后主动触发一次任务刷新，解决子页面比 App.vue 先 mounted 的竞态
-  await taskStore.fetchTasks(wsStore.currentId)
   wsStore.markReady()
 })
 

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 用例设计 | 人工逐条编写 | 上传文档 → AI 分段生成 |
 | 需求变更 | 人工逐条比对、手动改用例 | 上传新文档 → AI Diff + 用例级增量更新 |
-| 脚本编写 | Python/JS 脚本 | 录制回放 / `{{fn(arg)}}` 占位符，零代码 |
+| 脚本编写 | Python/JS 脚本 | `{{fn(arg)}}` 占位符，零代码 |
 | 报告分析 | 人工逐条看日志 | 执行完自动调 LLM 输出修复建议 |
 | 覆盖度评估 | 凭经验判断 | AI 分析盲区，自动追加补充用例 |
 
@@ -22,21 +22,20 @@
 Vue 3 前端（Element Plus + ECharts + Pinia）
     │ HTTP / WebSocket
 FastAPI 路由层
-  ├── auth / workspaces / webui / ai_cases
-  ├── api_test / test_plans / global_vars / pentest
+  ├── auth / workspaces / common / ai_cases
+  ├── api_test / test_plans / global_vars / pentest / share
     │
 ┌───┴──────────────────────────────┐
-│ WebUI 执行引擎                    │ 接口自动化引擎
-│ Recorder / ActionRunner          │ httpx 异步驱动
-│ BrowserPool（Semaphore=6）        │
+│ 接口自动化引擎                     │ AI 用例生成引擎
+│ httpx 异步驱动                     │ 文档解析 + RAG + 多模块并行
 └───────────────────┬──────────────┘
                     │
-        LangGraph Agent（可选）
+        技能体系（LangChain 工具注册 + SKILL.md 加载）
                     │
         共用基础设施（WebSocket / DB / JWT / AI / RAG）
 ```
 
-两类引擎职责分离：UI 测试依赖浏览器状态天然串行，接口测试是纯 HTTP 天然并发，强行统一会相互污染。LangGraph 作为可选层，核心测试功能不依赖 Agent。
+接口测试是纯 HTTP 天然并发，AI 用例生成受 LLM 并发上限约束，两者分开调度互不干扰。
 
 ---
 
@@ -48,37 +47,7 @@ Prompt 统一提取到 `skills/prompts/*.yaml`，懒加载 + LRU 缓存，**修�
 
 ---
 
-## 四、WebUI 执行引擎：ActionStep 驱动的确定性执行
-
-WebUI 自动化的核心挑战是**可靠性**——选择器会失效、SPA 路由没有整页刷新、AI 生成的步骤语义不精确。平台用三层设计解决：
-
-### 4.1 统一数据模型：ActionStep
-
-录制器、AI 生成、执行引擎之间用 `ActionStep` 字典作为统一接口。核心字段：`action`（22 种操作类型）、`selector`、`selectors`（候选列表，执行时按序回退）、`value`、`url`、`expected`（断言期望值，支持正则）、`description`、`timeout`、`optional`（失败不中断）。
-
-### 4.2 录制器：JS 事件注入 + 轮询
-
-录制器向有头浏览器页面注入 JS 脚本，监听用户操作存入 `window.__recEvents`，Python 侧每 200ms 轮询转换为 ActionStep，并通过 WebSocket 实时预览。
-
-**Selector 优先级**（JS 侧生成多个候选）：`data-testid` > `#id` > `[name=...]` > `[aria-label=...]` > `[placeholder=...]` > `:has-text(...)` > `tag.className` > `tag`。
-
-**SPA 路由处理**：同时监听 `MutationObserver`、`popstate`、`hashchange`，Python 轮询持续检查 `page.url` 变化，双路保障 pushState 路由不丢导航步骤；URL 变化后立即重新注入录制脚本。
-
-**智能步骤补全**：检测登录（用户名+密码+登录按钮）自动插入"等待登录 + 断言用户信息"；`submit` 后插入"等待响应 + 断言成功提示"；`navigate` 后插入"等待页面加载"。
-
-### 4.3 ActionRunner：多 Selector 回退 + 统一执行
-
-对交互类 action（click / fill / select 等），执行前依次探测所有候选 selector（`wait_for_selector` 2s 超时），找到可用者即执行。这解决了"录制时元素有 id，执行时 id 被框架动态替换"的高频问题。
-
-**navigate 策略**：统一用 `domcontentloaded`（不等网络 idle），对 SPA 比 `networkidle` 成功率高 3 倍以上。
-
-### 4.4 并发保护：进程内双锁
-
-同一 task_id 的执行和录制各用一把 `asyncio.Lock` + 运行集合保护，重复触发返回 `409 Conflict`；两把锁在后台任务 `finally` 中释放，不会死锁。`BrowserPool` 用 `Semaphore(6)` 控制浏览器并发，超出排队等待而非报错。
-
----
-
-## 五、需求变更增量更新：用例级精准合并
+## 四、需求变更增量更新：用例级精准合并
 
 需求变更后重新生成的最大问题是旧用例全量覆盖。平台解法：
 
@@ -88,7 +57,7 @@ WebUI 自动化的核心挑战是**可靠性**——选择器会失效、SPA 路
 
 ---
 
-## 六、废弃与禁用：两个概念分开存储
+## 五、废弃与禁用：两个概念分开存储
 
 | 字段 | 语义 | 执行影响 | 覆盖率影响 |
 | --- | --- | --- | --- |
@@ -99,7 +68,7 @@ WebUI 自动化的核心挑战是**可靠性**——选择器会失效、SPA 路
 
 ---
 
-## 七、需求-用例追踪矩阵
+## 六、需求-用例追踪矩阵
 
 覆盖度分析只能回答「用例写得好不好」，无法回答「有没有漏测」。追踪矩阵从需求出发建立双向映射：
 
@@ -111,7 +80,7 @@ WebUI 自动化的核心挑战是**可靠性**——选择器会失效、SPA 路
 
 ---
 
-## 八、接口测试的两个 AI 增强
+## 七、接口测试的两个 AI 增强
 
 **代码驱动用例生成**：直接粘贴接口实现代码（Python/Java/Go/Node.js/PHP），AI 解析入参、边界、异常路径，生成 P0/P1/P2 用例，解决 Swagger 滞后问题。
 
@@ -119,7 +88,7 @@ WebUI 自动化的核心挑战是**可靠性**——选择器会失效、SPA 路
 
 ---
 
-## 九、变量池：打通执行链路
+## 八、变量池：打通执行链路
 
 ```
 全局变量池  {{gvar:token}}  → 跨项目持久化（scope=global）
@@ -133,7 +102,7 @@ WebUI 自动化的核心挑战是**可靠性**——选择器会失效、SPA 路
 
 ---
 
-## 十、网络层可配置：面向真实测试环境
+## 九、网络层可配置：面向真实测试环境
 
 - **代理**：HTTP / HTTPS / SOCKS5，留空直连。
 - **Hosts 映射**：自定义 `httpx.AsyncHTTPTransport` 子类拦截连接，域名重定向到指定 IP，保留原域名作 `Host` 头，不改系统 hosts，应用内隔离。
@@ -142,29 +111,31 @@ WebUI 自动化的核心挑战是**可靠性**——选择器会失效、SPA 路
 
 ---
 
-## 十一、实时推送：全程 WebSocket，不轮询
+## 十、实时推送：全程 WebSocket，不轮询
 
-所有耗时任务（用例生成、执行、压测、AI 分析、录制预览）HTTP 立即返回，后台异步执行，WebSocket 推送进度。服务端 30 秒心跳保活，超 40 秒清理僵尸连接；断线兜底靠任务结果写库 + 前端轮询恢复。
+所有耗时任务（用例生成、接口执行、压测、AI 分析）HTTP 立即返回，后台异步执行，WebSocket 推送进度。服务端 30 秒心跳保活，超 40 秒清理僵尸连接；断线兜底靠任务结果写库 + 前端轮询恢复。
 
 工作空间隔离：广播只推送给同一工作空间的连接。
 
 ---
 
-## 十二、鉴权与用户管理
+## 十一、鉴权与用户管理
 
-JWT 中间件统一验证 `/api/` 请求，白名单（登录、健康检查、下载、CI/CD Webhook）放行。密码 bcrypt 哈希，Token 有效期 7 天。
+JWT 中间件统一验证 `/api/` 请求，白名单（登录、健康检查、下载、CI/CD Webhook、只读分享）放行。密码 bcrypt 哈希，Token 有效期 7 天。
+
+例外通道有两个：CI/CD 触发走计划级 `webhook_token`，IM 卡片里的报告链接走 HMAC 签名令牌（见第二十二章）。两者都是“不能假设访问者会登录”的场景。
 
 前端 axios 拦截器 401 后用 `router.replace` 软跳转（非 `window.location.href` 硬跳转），避免页面重载触发初始化请求死循环。
 
 ---
 
-## 十三、工作空间与多用户数据隔离
+## 十二、工作空间与多用户数据隔离
 
-工作空间是顶层隔离单元，AI 用例、WebUI 任务、接口项目、测试计划、全局变量均挂在其下。成员 role 分 owner（管理成员）/ member（读写数据），admin 可跨空间查看。升级时旧数据自动归入「默认空间」，无感知兼容。
+工作空间是顶层隔离单元，AI 用例、接口项目、测试计划、全局变量均挂在其下。成员 role 分 owner（管理成员）/ member（读写数据），admin 可跨空间查看。升级时旧数据自动归入「默认空间」，无感知兼容。
 
 ---
 
-## 十四、数据库：向前兼容 + asyncpg 事务隔离
+## 十三、数据库：向前兼容 + asyncpg 事务隔离
 
 启动时 `create_all` 自动建表，新字段用 `ALTER TABLE ... ADD COLUMN` 兼容旧库。SQLite（本机）/ PostgreSQL（Docker）双兼容，只改 `DATABASE_URL`。
 
@@ -172,19 +143,17 @@ JWT 中间件统一验证 `/api/` 请求，白名单（登录、健康检查、�
 
 ---
 
-## 十五、RAG 知识库：分段检索替代硬截断
+## 十四、RAG 知识库：分段检索替代硬截断
 
 文档按 900 字/段（200 字重叠）分段入库，生成时按模块名检索最相关段落（pgvector 余弦相似度 / SQLite 降级关键词匹配），避免超长文档后半部分被遗漏。embedding 不可用时自动降级，不中断流程。
 
 ---
 
-## 十六、稳定性保障
+## 十五、稳定性保障
 
 - **截断 JSON 修复**：LLM 输出被 `max_tokens` 截断时，扫描最后一个完整元素并补齐闭合括号。
-- **WebUI 三级兜底**：元素 > 3 正常分析；≤ 3 走文档驱动；无文档走页面正文，配合分屏自动滚动抓取懒加载内容。
 - **中文 PDF**：pymupdf 优先（直接读 Unicode），PyPDF2 降级。
 - **Anthropic 代理兼容**：防御性解析 content 字段、过滤 thinking block，兼容各类中转代理。
-- **录制/执行细节**：表单跳转用 `beforeunload` 兜底导航；`stop_recording` 后立即清理 session 防内存泄漏；空值/无 timeout 参数的边界均做防御处理。
 
 ---
 
@@ -193,14 +162,16 @@ JWT 中间件统一验证 `/api/` 请求，白名单（登录、健康检查、�
 | 问题 | 选型 | 原因 |
 | --- | --- | --- |
 | 异步服务 | FastAPI + Uvicorn | 原生 async，自动 API 文档 |
-| Agent 编排 | LangGraph + LangChain | 工作流状态机 + 工具注册 |
+| Agent 能力 | LangChain 工具注册 + SKILL.md 技能 | 技能可插拔，文档化定义能力边界 |
 | 数据库 | SQLite / PostgreSQL | 开发零配置，生产多并发 |
-| 浏览器自动化 | Playwright | async API，多浏览器，录制支持 |
+| 浏览器渲染 | Playwright | HTML 报告转 PDF（Chromium headless） |
 | 接口执行 | httpx | 原生异步，支持自定义 Transport |
 | 实时通信 | WebSocket | 服务端主动推送 |
 | 前端 | Vue 3 + Element Plus | 组件成熟，适合工具类产品 |
 | AI 调用 | 统一 HTTP API | 支持任意模型，不依赖本机 CLI |
 | 鉴权 | JWT + bcrypt | 中间件统一验证，密码安全存储 |
+| IM 通知 | 群机器人 Webhook（飞书/钉钉/企微） | 零自建应用成本；代价是只能发链接，发文件与卡片回传交互做不到 |
+| 只读分享链接 | HMAC 短期签名令牌 | 不动 JWT 体系即可让外部点开报告；更换 `SECRET_KEY` 即全量撤销 |
 | Prompt 管理 | YAML + prompt_loader | 与代码解耦，修改无需重启 |
 | 限流 | slowapi | 按真实 IP，支持反向代理 |
 | 反向代理 | Nginx（可选） | WebSocket 升级，HTTPS |
@@ -210,60 +181,31 @@ JWT 中间件统一验证 `/api/` 请求，白名单（登录、健康检查、�
 
 ---
 
-## 十七、WebUI 场景规划：AI 只做"测什么"，人来做"怎么点"
-
-### 17.1 根本问题：AI 生成的 selector 是猜的
-
-AI 看到的是静态元素元数据，SPA 动态 id、条件渲染、弹窗时序的任何偏差都会导致失败。录制器则从真实 DOM 提取 selector，亲测可用。**结论：AI 只做场景规划（测什么），不做 steps_json 生成（怎么点）。**
-
-### 17.2 场景规划接口设计
-
-`POST /cases/plan-scenes/{task_id}` 输入：页面关键元素（按功能区分组去重）、已有用例名称（防重复）、需求文档摘要；场景数量按信息量分级（有文档 8-10 / 有元素 6-8 / 无信息 5-6）。
-
-输出 5 个落地维度的场景列表（名称、优先级、操作步骤描述、预期结果），持久化到 `TestTask.scene_plan`，支持追加规划。**5 个维度**：核心业务流程（P0）、表单验证（P1）、数据增删改（P1）、列表与筛选（P1）、异常与错误反馈（P1）。不选"权限控制"和"并发"（单 session 录制无法实现）。
-
-### 17.3 场景 → 录制联动
-
-AI 规划出场景列表后，点「开始录制」即关抽屉启动有头浏览器，用户录制操作 → 停止 → AI 健壮化 → 保存用例 → 场景标记 recorded=true。重新规划时保留已录制场景，只清空未录制的。
-
----
-
-## 十八、录制步骤健壮化：step_hardener
-
-录制器虽已生成多候选 selector，但原始候选质量参差（动态数字 id、哈希 class）。`skills/step_hardener.py` 在保存时自动运行：
-
-- **Selector 评级（A/B/C/D）**：A（data-testid/aria-label/name/placeholder）> B（:has-text/role/type）> C（.class/#id）> D（动态 id/哈希 class，标红提示）。
-- **候选推导**：从 `#id` 推 `[name=id]`/`[aria-label=id]`，从 description 提取 `:has-text(...)`，fill/type 的 value 作 `[placeholder=value]` 候选，合并后按 A→B→C→D 重排。
-- **断言插入**：检测"登录/提交/确认/删除"等关键操作，下一步非 assert/wait 时自动插入 `wait` + `assert_visible`（optional）。
-- **前端编辑器**：双 Tab（基本信息 / 步骤编辑器），每行显示评级标签，D 级 selector 标红并可一键切换备选。
-
----
-
-## 十九、接口自动化 WebSocket 隔离
+## 十六、接口自动化 WebSocket 隔离
 
 接口生成/执行/压测的进度按 `project_id` 动态路由（`api_gen_{id}` / `api_exec_{id}` / `api_load_{id}`），替代固定 client_id，多用户操作不同项目时进度完全隔离。
 
 ---
 
-## 二十、覆盖度优化耗时控制
+## 十七、覆盖度优化耗时控制
 
 覆盖度分析从「每模块两轮 LLM（600s）」优化为「单轮 + 并发 Semaphore(4) + 模块上限 8（120s）」，用第二轮盲区确认的少量补充场景换取 5× 速度提升。
 
 ---
 
-## 二十一、Mock 服务
+## 十八、Mock 服务
 
 轻量内置 Mock，路由注册在 `/mock/*`（不经过 JWT，前端联调无需 token）。匹配优先级：method + path 精确匹配 → path 通配符 → 404；`match_params` 支持对请求体/查询参数做子集匹配，每次命中记录请求日志。
 
 ---
 
-## 二十二、定时执行调度器
+## 十九、定时执行调度器
 
 测试计划支持 Cron 定时触发（APScheduler）。服务重启时扫描 `cron_enabled=True` 的计划自动恢复注册；启用/禁用切换动态 add_job / remove_job，无需重启。
 
 ---
 
-## 二十三、接口用例生成：请求体注入与动态场景规划
+## 二十、接口用例生成：请求体注入与动态场景规划
 
 接口用例 AI 生成链路（curl 解析 → 分组 → 预探测 → 场景分析 → 逐条生成 → 断言校验 → ReAct 自检）早期存在三个质量问题，已修复：
 
@@ -273,17 +215,7 @@ AI 规划出场景列表后，点「开始录制」即关抽屉启动有头浏�
 
 ---
 
-## 二十四、WebUI 控制流：if/else 与 while
-
-WebUI 用例从线性执行升级为支持条件分支与循环轮询。执行引擎通过 `skills/control_flow.py` 将扁平 `steps_json` 与嵌套步骤树无损互转（`unflatten`/`flatten`），条件表达式用 `ast` 白名单安全求值（禁用 `eval`）。
-
-第一阶段支持 `if / else / endif`（条件分支）与 `while / endwhile`（循环轮询，`max_iter` 防死循环、`delay_ms` 轮询间隔）。条件 DSL 支持 `exists/visible/hidden/count/text(sel)`、页面属性 `url/title`、比较/逻辑/`contains`、`{{key}}` 变量替换。
-
-`for/endfor/break/continue/elseif/try/goto/label` 已在 `docs/webui-control-flow-design.md` 规划，第一阶段显式禁止，遇到会明确报错而非静默执行。
-
----
-
-## 二十五、Docker 一键部署
+## 二十一、Docker 一键部署
 
 生产环境通过 Docker Compose 一键部署，前端构建与后端运行分两阶段打包进同一镜像：
 
@@ -295,6 +227,20 @@ WebUI 用例从线性执行升级为支持条件分支与循环轮询。执行�
 
 ---
 
+## 二十二、测试计划结果通知与报告免登录分享
+
+CI 触发执行后要把结果发到飞书/钉钉/企微群，还要让人**在群里直接点开报告**。难点不在发消息，在于平台原本只认 JWT。
+
+- **鉴权断层**：卡片链接在浏览器新窗口打开，拿不到 localStorage 里的 JWT，跳报告页必然 401。解法是为报告签发 HMAC 短期令牌：格式 `<过期时间戳>.<签名>`，签名 payload 绑 `plan_report:{id}:{exp}`，令牌本身不携带任何资源信息——改一个字符、或拿去访问另一份报告都校验失败。签名密钥用独立上下文从 `SECRET_KEY` 派生，不与 JWT 密钥材料混用；更换 `SECRET_KEY` 即可全量撤销已发出的链接。
+- **路由必须同时进中间件白名单**：`main.py` 的全局鉴权中间件先于路由执行，新增免 JWT 端点忘了加 `/api/v1/shared/` 就会在中间件层被 401 拦死，路由里写得再对也看不到。失败返回 **403 而不是 401**：401 会被前端拦截器把访问者踢去登录页，而分享场景根本没有登录这件事。
+- **通知不能污染主流程**：发送是同步阻塞（最长 8s），放 `asyncio.to_thread` 里跑，不卡事件循环；`fire_alert` 失败只打日志。反过来，**业务通知显式关闭防抖**（`rate_limit=0`）——它是每次执行的事件而不是重复报错，CI 连续失败时吞掉后几条会让人误判“已经修好了”。
+- **计划级配置 + 回退全局**：`test_plans` 加 4 列（开关 / webhook / 类型 / 事件）实现“不同计划发不同群”，留空回退 `ALERT_WEBHOOK_*`；事件按 `start/success/failed/aborted` 订阅，默认不含“开始执行”（CI 高频触发会刷屏）。后台任务跳出一个 session 后再访问 ORM 属性会触发懒加载异常，所以配置必须在会话内 `snapshot` 成纯 dict 带出。
+- **渲染单一来源**：登录版与分享版的 HTML/PDF 共用 `api/report_render.py`。复制一份必然漂移成「登录版详细、分享版简陋」，那种差异排查起来极其费时。
+- **降级要明说**：卡片按钮依赖 `PUBLIC_BASE_URL`（收件人浏览器能打开的地址）。未配置时不静默去掉按钮，而是在正文写明原因，否则不明情况的收件人会以为平台坏了。
+- **边界**：报告内容含响应预览与变量快照，可能带令牌一类敏感值，**一条分享链接等同于“能看这份报告”的凭据**，只应发到项目群；数据接口 30 次/分钟、PDF 10 次/分钟分级限流。卡片回传交互（群里点“重跑”）与把 PDF 作为文件发进群都依赖飞书**自建应用**，自定义机器人 Webhook 做不到。
+
+---
+
 ## 一句话总结
 
-> 平台的设计主线是**把 AI 能力嵌入测试生命周期的每个环节**——场景规划让 AI 决定"测什么"，录制让人负责"怎么点"，健壮化保证录制结果的执行可靠性，可视化步骤编辑器让调整有据可查，工作空间支持团队协作，三层变量池打通接口链路，RAG 替代硬截断，多级兜底保证各种场景下都能生成——整体目标是让测试工程师从重复劳动中解放出来，专注于测试策略和质量判断。
+> 平台的设计主线是**把 AI 能力嵌入测试生命周期的每个环节**——文档驱动让 AI 决定“测什么”，工作空间支持团队协作，三层变量池打通接口链路，RAG 替代硬截断，多级兜底保证各种场景下都能生成——整体目标是让测试工程师从重复劳动中解放出来，专注于测试策略和质量判断。

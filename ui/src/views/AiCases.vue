@@ -41,16 +41,6 @@
               <div class="record-header">
                 <span class="record-name">{{ r.task_name }}</span>
                 <div class="record-actions">
-                  <el-tooltip content="用例覆盖度优化" placement="top">
-                    <el-button
-                      size="small"
-                      type="primary"
-                      link
-                      @click.stop="openOptimizeDialog(r)"
-                    >
-                      <el-icon><MagicStick /></el-icon>
-                    </el-button>
-                  </el-tooltip>
                   <el-tooltip content="文档变更·增量更新" placement="top">
                     <el-button
                       size="small"
@@ -75,8 +65,12 @@
                 <el-tag size="small" type="primary" effect="plain" v-if="r.gen_status === 'generating'">
                   <el-icon class="is-loading"><Loading /></el-icon> 生成中...
                 </el-tag>
+                <el-tag size="small" type="warning" effect="plain" v-if="r.gen_status === 'cancelling'">
+                  <el-icon class="is-loading"><Loading /></el-icon> 取消中...
+                </el-tag>
                 <el-tag size="small" type="danger" effect="plain" v-if="r.gen_status === 'failed'">生成失败</el-tag>
-                <span class="record-count">{{ r.case_count }} 条用例</span>
+                <el-tag size="small" type="info" effect="plain" v-if="r.gen_status === 'cancelled'">已取消</el-tag>
+                <span class="record-count">{{ r.case_count }} {{ r.gen_mode === 'points' ? '个测试点' : '条用例' }}</span>
                 <span class="record-date">{{ formatDate(r.created_at) }}</span>
               </div>
             </div>
@@ -93,28 +87,22 @@
               <div class="detail-title">
                 <el-icon color="#409eff" :size="18"><MagicStick /></el-icon>
                 <span class="detail-task-name">{{ current.task_name }}</span>
-                <el-tag size="small" type="primary" effect="plain">{{ current.case_count }} 条用例</el-tag>
+                <el-tag size="small" type="primary" effect="plain">{{ current.case_count }} {{ current.gen_mode === 'points' ? '个测试点' : '条用例' }}</el-tag>
+                <el-tag v-if="current.gen_mode === 'points'" size="small" type="success" effect="plain">测试点</el-tag>
                 <el-tag v-if="current.parent_id" size="small" type="warning" effect="plain">增量更新版本</el-tag>
               </div>
               <!-- 第二行：操作按钮分组 -->
               <div class="detail-actions">
-                <!-- 编辑组 -->
-                <div class="btn-group">
+                <!-- 编辑组（测试点模式不适用，隐藏） -->
+                <div class="btn-group" v-if="current.gen_mode !== 'points'">
                   <el-button type="primary" size="small" plain @click="openAddCase">
                     <el-icon><Plus /></el-icon>新建用例
                   </el-button>
                 </div>
-                <!-- AI 操作组 -->
-                <div class="btn-group">
+                <!-- AI 操作组（测试点模式隐藏） -->
+                <div class="btn-group" v-if="current.gen_mode !== 'points'">
                   <el-button type="warning" size="small" plain @click="openDiffDialog(current)">
                     <el-icon><Refresh /></el-icon>文档变更更新
-                  </el-button>
-                  <el-button
-                    type="success" size="small"
-                    @click="openOptimizeDialog(current)"
-                    :loading="optimizing && optimizeTarget?.id === current.id"
-                  >
-                    <el-icon><MagicStick /></el-icon>覆盖度优化
                   </el-button>
                   <el-button
                     type="info" size="small"
@@ -133,10 +121,10 @@
                 </div>
                 <!-- 下载组 -->
                 <div class="btn-group" v-if="current.has_md || current.has_xmind || current.has_xlsx">
-                  <el-button v-if="current.has_md" size="small" @click="download(current.id, 'md')">
+                  <el-button v-if="current.has_md" size="small" :loading="downloading === 'md'" @click="download(current, 'md')">
                     <el-icon><Download /></el-icon>MD
                   </el-button>
-                  <el-button v-if="current.has_xmind" size="small" type="warning" plain @click="download(current.id, 'xmind')">
+                  <el-button v-if="current.has_xmind" size="small" type="warning" plain :loading="downloading === 'xmind'" @click="download(current, 'xmind')">
                     <el-icon><Download /></el-icon>XMind
                   </el-button>
                   <el-button
@@ -164,7 +152,72 @@
             style="margin-bottom:12px"
           />
 
-          <div v-if="current.modules && current.modules.length" class="modules-preview">
+          <!-- 测试点模式：模块分组 + 一句话测试点（带场景标签） -->
+          <div v-if="current.gen_mode === 'points' && current.modules && current.modules.length" class="points-preview">
+            <div class="modules-toolbar">
+              <span class="modules-stat">共 {{ activePointCount }} 个测试点</span>
+            </div>
+            <el-collapse v-model="openModules">
+              <template v-for="(mod, mi) in current.modules" :key="mi">
+                <el-collapse-item :name="mi">
+                  <template #title>
+                    <div class="mod-title">
+                      <el-icon color="#67c23a"><FolderOpened /></el-icon>
+                      <span>{{ mod.name }}</span>
+                      <el-badge
+                        :value="pointLeafCount(mod)"
+                        :type="pointLeafCount(mod) > 0 ? 'primary' : 'info'"
+                        class="mod-badge"
+                      />
+                      <el-button size="small" link type="primary" style="margin-left:10px" @click.stop="openAddBigPoint(mod.name)">
+                        <el-icon><Plus /></el-icon>新增大点
+                      </el-button>
+                    </div>
+                  </template>
+                  <div class="point-list">
+                    <template v-for="p in (mod.points || [])" :key="p.id">
+                      <!-- 两级结构：大点（主题）+ 小点（具体检查项）；历史扁平数据无 children，仍按单行渲染 -->
+                      <div v-if="(p.children || []).length" class="point-group">
+                        <div class="point-item point-parent">
+                          <span class="point-id">{{ p.id }}</span>
+                          <span class="point-text">{{ p.text }}</span>
+                          <span class="point-child-count">{{ p.children.length }} 项</span>
+                          <span class="point-actions">
+                            <el-button size="small" link type="primary" @click="openEditBigPoint(p, mod.name)">编辑</el-button>
+                            <el-button size="small" link type="success" @click="openAddChildPoint(p, mod.name)">加小点</el-button>
+                            <el-button size="small" link type="danger" @click="deletePointItem(p, mod.name, false)">删除</el-button>
+                          </span>
+                        </div>
+                        <div class="point-children">
+                          <div v-for="c in p.children" :key="c.id" class="point-item">
+                            <el-tag size="small" :type="pointSceneType(c.scene)" effect="plain">{{ c.scene || '正向' }}</el-tag>
+                            <span class="point-id">{{ c.id }}</span>
+                            <span class="point-text">{{ c.text }}</span>
+                            <span class="point-actions">
+                              <el-button size="small" link type="primary" @click="openEditChildPoint(c, p, mod.name)">编辑</el-button>
+                              <el-button size="small" link type="danger" @click="deletePointItem(c, mod.name, true)">删除</el-button>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                      <div v-else class="point-item">
+                        <el-tag size="small" :type="pointSceneType(p.scene)" effect="plain">{{ p.scene || '正向' }}</el-tag>
+                        <span class="point-id">{{ p.id }}</span>
+                        <span class="point-text">{{ p.text }}</span>
+                        <span class="point-actions">
+                          <el-button size="small" link type="primary" @click="openEditBigPoint(p, mod.name)">编辑</el-button>
+                          <el-button size="small" link type="success" @click="openAddChildPoint(p, mod.name)">加小点</el-button>
+                          <el-button size="small" link type="danger" @click="deletePointItem(p, mod.name, false)">删除</el-button>
+                        </span>
+                      </div>
+                    </template>
+                    <el-empty v-if="!(mod.points || []).length" description="无测试点" :image-size="60" />
+                  </div>
+                </el-collapse-item>
+              </template>
+            </el-collapse>
+          </div>
+          <div v-else-if="current.modules && current.modules.length" class="modules-preview">
             <!-- 废弃用例开关 -->
             <div class="modules-toolbar">
               <span class="modules-stat">
@@ -181,6 +234,26 @@
                 size="small"
                 style="margin-left:12px"
               />
+              <!-- 跨模块批量删除工具栏（常驻） -->
+              <div class="batch-del-bar">
+                <span v-if="totalSelected > 0" class="batch-del-count">已选 {{ totalSelected }} 条</span>
+                <el-button
+                  size="small"
+                  type="danger"
+                  :disabled="totalSelected === 0"
+                  :loading="batchDeletingAll"
+                  @click="batchDeleteAllSelected"
+                >
+                  <el-icon><Delete /></el-icon>
+                  批量删除{{ totalSelected > 0 ? ` (${totalSelected})` : '' }}
+                </el-button>
+                <el-button
+                  v-if="totalSelected > 0"
+                  size="small"
+                  link
+                  @click="clearAllSelection"
+                >清空选择</el-button>
+              </div>
             </div>
 
             <el-collapse v-model="openModules">
@@ -220,7 +293,9 @@
                     </div>
                   </template>
                   <el-table
-                    :data="visibleCases(mod)"
+                    :ref="(el) => setModTableRef(mi, el)"
+                    :data="visibleCasesByModule[mi]"
+                    row-key="id"
                     stripe size="small" style="width:100%"
                     :row-class-name="({ row }) => row.status === 'deprecated' ? 'row-deprecated' : ''"
                     @selection-change="(rows) => onSelectionChange(mi, rows)"
@@ -244,6 +319,15 @@
                       </template>
                     </el-table-column>
                     <el-table-column prop="type" label="类型" width="90" />
+                    <el-table-column prop="case_type" label="场景类型" width="90" align="center">
+                      <template #default="{ row }">
+                        <el-tag
+                          size="small"
+                          :type="row.case_type === '异常' ? 'danger' : row.case_type === '边界' ? 'warning' : row.case_type === '规则' ? 'info' : row.case_type === '回归' ? 'info' : 'success'"
+                          effect="plain"
+                        >{{ row.case_type || '正向' }}</el-tag>
+                      </template>
+                    </el-table-column>
                     <el-table-column prop="test_method" label="测试方法" width="110" show-overflow-tooltip>
                       <template #default="{ row }">
                         <el-tag v-if="row.test_method" size="small" type="success">{{ row.test_method }}</el-tag>
@@ -303,7 +387,23 @@
             <el-progress
               :percentage="coverageData.total ? Math.round(count / coverageData.total * 100) : 0"
               style="flex:1;margin:0 10px" :show-text="false"
-              :color="type === '功能测试' ? '#409eff' : type === '性能测试' ? '#e6a23c' : '#67c23a'"
+              :color="type === '功能测试' ? '#409eff' : '#909399'"
+            />
+            <span class="count-label">{{ count }} 条</span>
+          </div>
+        </div>
+
+        <el-divider />
+
+        <!-- 场景类型分布（正向/异常/边界/规则/回归） -->
+        <div class="section-title">场景类型分布</div>
+        <div class="type-bars">
+          <div v-for="(count, scene) in coverageData.scene_distribution" :key="scene" class="priority-row">
+            <span class="type-label">{{ scene }}</span>
+            <el-progress
+              :percentage="coverageData.total ? Math.round(count / coverageData.total * 100) : 0"
+              style="flex:1;margin:0 10px" :show-text="false"
+              :color="scene === '正向' ? '#67c23a' : scene === '异常' ? '#f56c6c' : scene === '边界' ? '#e6a23c' : scene === '规则' ? '#409eff' : '#909399'"
             />
             <span class="count-label">{{ count }} 条</span>
           </div>
@@ -598,88 +698,36 @@
       </template>
     </el-dialog>
 
-    <!-- 优化对话框 -->
-    <el-dialog
-      v-model="optimizeDialogVisible"
-      title="用例覆盖度优化"
-      width="520px"
-      :close-on-click-modal="false"
-    >
-      <div v-if="optimizeTarget" class="optimize-info">
-        <el-descriptions :column="2" border size="small">
-          <el-descriptions-item label="任务名称">{{ optimizeTarget.task_name }}</el-descriptions-item>
-          <el-descriptions-item label="现有用例数">
-            <el-tag type="info">{{ optimizeTarget.case_count }} 条</el-tag>
-          </el-descriptions-item>
-        </el-descriptions>
-        <el-alert
-          title="AI 将分析现有用例的覆盖盲区，自动补充边界测试、异常流程、安全测试等场景，并优化现有步骤和预期结果。优化完成后将覆盖原记录。"
-          type="info"
-          show-icon
-          :closable="false"
-          style="margin-top:14px"
-        />
-        <div class="optimize-tags">
-          <span class="tag-label">将补充：</span>
-          <el-tag size="small" type="danger">边界值测试</el-tag>
-          <el-tag size="small" type="warning">异常/错误流程</el-tag>
-          <el-tag size="small" type="success">安全测试</el-tag>
-          <el-tag size="small">兼容性测试</el-tag>
-          <el-tag size="small" type="info">性能场景</el-tag>
-        </div>
-      </div>
-
-      <div v-if="optimizing" class="generating-tip" style="margin-top:14px">
-        <div class="gen-progress-header">
-          <el-icon class="spin"><Loading /></el-icon>
-          <span class="gen-stage-text">{{ genStage }}</span>
-          <span class="gen-pct">{{ genPercent }}%</span>
-        </div>
-        <el-progress
-          :percentage="genPercent"
-          :stroke-width="10"
-          :show-text="false"
-          status="striped"
-          striped
-          striped-flow
-          :duration="6"
-          style="margin-top:8px"
-        />
-        <div style="font-size:11px;color:#909399;margin-top:6px;text-align:center">
-          覆盖度分析 + AI 优化约需 1-3 分钟
-        </div>
-      </div>
-
-      <template #footer>
-        <el-button
-          v-if="optimizing"
-          type="danger"
-          plain
-          @click="cancelOptimize"
-        >
-          取消优化
-        </el-button>
-        <el-button v-else @click="optimizeDialogVisible = false">取消</el-button>
-        <el-button
-          type="primary"
-          :loading="optimizing"
-          @click="doOptimize"
-          :disabled="optimizing"
-        >
-          {{ optimizing ? '优化中...' : '开始优化' }}
-        </el-button>
-      </template>
-    </el-dialog>
-
     <!-- 生成对话框 -->
     <el-dialog v-model="genDialogVisible" title="AI 用例生成" width="600px" :close-on-click-modal="false">
-      <el-form :model="genForm" label-width="90px" :rules="genRules" ref="genFormRef">
+      <el-form :model="genForm" label-width="128px" :rules="genRules" ref="genFormRef">
         <el-form-item label="任务名称" prop="task_name">
           <el-input v-model="genForm.task_name" placeholder="如：会员中心功能测试" />
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span class="lbl-tip">生成内容
+              <el-tooltip placement="top">
+                <template #content>
+                  <div style="max-width:300px;line-height:1.6">
+                    <template v-if="genForm.gen_mode === 'points'">测试点：大点（功能主题）+ 小点（具体检查项）两级结构，按模块分组、小点带正向/异常/边界等场景标签，只说明「要测什么」，不含步骤与预期；每个需求点一个大点、下挂多个小点，覆盖更全。</template>
+                    <template v-else>测试用例：含前置条件、步骤、预期结果与优先级，可直接执行。</template>
+                  </div>
+                </template>
+                <el-icon class="hint-icon"><QuestionFilled /></el-icon>
+              </el-tooltip>
+            </span>
+          </template>
+          <el-radio-group v-model="genForm.gen_mode" @change="onGenModeChange">
+            <el-radio value="cases">测试用例</el-radio>
+            <el-radio value="points">测试点</el-radio>
+          </el-radio-group>
         </el-form-item>
         <el-form-item label="需求来源">
           <el-radio-group v-model="genForm.sourceType">
             <el-radio value="file">上传文档</el-radio>
+            <el-radio value="folder">需求文件夹</el-radio>
+            <el-radio value="path">本机路径</el-radio>
             <el-radio value="text">手动输入</el-radio>
           </el-radio-group>
         </el-form-item>
@@ -687,23 +735,74 @@
           <el-upload
             ref="uploadRef"
             :auto-upload="false"
-            :limit="1"
+            :limit="20"
+            multiple
             :on-change="handleFileChange"
-            :on-remove="() => { genForm.document_path = ''; uploadedFile = null }"
+            :on-remove="handleFileRemove"
             accept=".pdf,.docx,.doc,.xlsx,.xls,.txt,.md,.html,.htm,.csv,.json,.pptx"
             drag
           >
             <el-icon size="40" color="#c0c4cc"><UploadFilled /></el-icon>
             <div style="font-size:14px;color:#606266;margin-top:8px">
-              拖拽文件到此处，或 <em style="color:#409eff">点击上传</em>
+              拖拽文件到此处，或 <em style="color:#409eff">点击上传</em>（可多选）
             </div>
             <template #tip>
-              <div style="color:#909399;font-size:12px;margin-top:4px">
-                支持 PDF / Word / Excel / TXT / Markdown 等，≤ 20MB
+              <div style="font-size:12px;color:#909399;margin-top:4px">
+                支持 PDF / Word / Excel / TXT / Markdown 等，可多选合并为一份需求（最多 20 个，单个 ≤ 20MB）
               </div>
             </template>
           </el-upload>
+          <div v-if="uploadedFiles.length > 1" style="font-size:12px;color:#67c23a;margin-top:6px">
+            已选 {{ uploadedFiles.length }} 个文档：{{ uploadedFiles.map(f => f.name).slice(0, 6).join('、') }}{{ uploadedFiles.length > 6 ? ' 等' : '' }}
+          </div>
           <el-alert v-if="uploadError" :title="uploadError" type="error" show-icon :closable="false" style="margin-top:8px" />
+        </el-form-item>
+        <el-form-item v-else-if="genForm.sourceType === 'folder'" label="需求文件夹">
+          <div style="width:100%">
+            <el-button @click="pickFolder('gen')">
+              <el-icon style="margin-right:6px"><FolderOpened /></el-icon>选择文件夹
+            </el-button>
+            <el-button v-if="genFolder.files.length" link type="danger" @click="clearFolder('gen')">清空</el-button>
+            <div style="font-size:12px;color:#909399;margin-top:6px">
+              <template v-if="genFolder.files.length">
+                已选 {{ genFolder.files.length }} 个可解析文档（约 {{ (genFolder.bytes / 1024).toFixed(0) }}KB）
+                <span v-if="genFolder.images.length">，含 {{ genFolder.images.length }} 张图片一起分析</span>
+                <span v-if="genFolder.skipped">，忽略 {{ genFolder.skipped }} 个不支持文件</span>
+              </template>
+              <template v-else>整个需求目录一次导入，支持 PDF / Word / Excel / Markdown 等，单文件 ≤ 20MB；目录内图片会自动纳入需求分析</template>
+            </div>
+            <div v-if="genFolder.files.length" style="margin-top:4px">
+              <el-tag v-for="n in folderPreview(genFolder)" :key="n" size="small" style="margin:2px 4px 0 0">{{ n }}</el-tag>
+              <span v-if="genFolder.files.length > 6" style="font-size:12px;color:#909399">等 {{ genFolder.files.length }} 个</span>
+            </div>
+          </div>
+          <input
+            ref="genFolderInput"
+            type="file"
+            webkitdirectory
+            multiple
+            style="display:none"
+            @change="onFolderSelected('gen', $event)"
+          />
+        </el-form-item>
+        <el-form-item v-else-if="genForm.sourceType === 'path'" label="本机路径">
+          <el-input v-model="genForm.local_path" placeholder="需求文件夹或文档的绝对路径，如 D:\...\测试用例\扫描仪社区第一期">
+            <template #append>
+              <el-button :loading="pathChecking" @click="checkLocalPath('gen')">检测</el-button>
+            </template>
+          </el-input>
+          <div v-if="genPathInfo" style="font-size:12px;color:#67c23a;margin-top:6px">
+            <template v-if="genPathInfo.is_dir">
+              文件夹可解析：{{ genPathInfo.files.length }} 个需求文档
+              <span v-if="(genPathInfo.image_paths || []).length">，{{ genPathInfo.image_paths.length }} 张图片</span>
+              <span v-if="genPathInfo.skipped.length">，忽略 {{ genPathInfo.skipped.length }} 个不支持文件</span>
+            </template>
+            <template v-else-if="genPathInfo.is_image">图片可解析：{{ genPathInfo.path }}（将由视觉模型解读）</template>
+            <template v-else>文档可解析：{{ genPathInfo.files[0].path }}</template>
+          </div>
+          <div style="font-size:12px;color:#909399;margin-top:4px">
+            只读取不复制、不会删除原始目录；要求服务与文档同机
+          </div>
         </el-form-item>
         <el-form-item v-else label="需求内容" prop="content">
           <el-input
@@ -713,7 +812,61 @@
             placeholder="请输入需求文档内容或功能描述..."
           />
         </el-form-item>
-        <el-form-item label="输出格式">
+        <el-form-item>
+          <template #label>
+            <span class="lbl-tip">需求图片
+              <el-tooltip placement="top">
+                <template #content>
+                  <div style="max-width:300px;line-height:1.6">图片会先由视觉模型逐张解读为文字再参与需求分析；「需求文件夹」「本机路径」里目录内的图片会自动纳入，无需重复选择；模型不支持图片时生成仍继续，只会在进度里提示。</div>
+                </template>
+                <el-icon class="hint-icon"><QuestionFilled /></el-icon>
+              </el-tooltip>
+            </span>
+          </template>
+          <div style="width:100%">
+            <el-button @click="pickImages('gen')">
+              <el-icon style="margin-right:6px"><Picture /></el-icon>选择图片
+            </el-button>
+            <el-button v-if="genImages.files.length" link type="danger" @click="clearImages('gen')">清空</el-button>
+            <div v-if="genImages.files.length" style="font-size:12px;color:#909399;margin-top:6px">
+              已选 {{ genImages.files.length }} 张图片（约 {{ (genImages.bytes / 1024).toFixed(0) }}KB）
+              <span v-if="genImages.skipped">，忽略 {{ genImages.skipped }} 张不支持图片</span>
+            </div>
+            <div v-if="genImages.files.length" class="image-thumb-row">
+              <el-image
+                v-for="im in genImages.files.slice(0, 8)"
+                :key="im.url"
+                :src="im.url"
+                :alt="im.name"
+                fit="cover"
+                class="image-thumb"
+              />
+              <span v-if="genImages.files.length > 8" style="font-size:12px;color:#909399">等 {{ genImages.files.length }} 张</span>
+            </div>
+          </div>
+          <input
+            ref="genImageInput"
+            type="file"
+            accept="image/*"
+            multiple
+            style="display:none"
+            @change="onImageSelected('gen', $event)"
+          />
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span class="lbl-tip">输出格式
+              <el-tooltip placement="top">
+                <template #content>
+                  <div style="max-width:300px;line-height:1.6">
+                    <template v-if="genForm.gen_mode === 'points'">测试点仅支持 Markdown 与 XMind；按功能模块分组，模块内为「大点+小点」两级要点，不生成「冒烟测试」模块。</template>
+                    <template v-else>Markdown 便于阅读，XMind / Excel 可用办公软件直接打开；结果按功能模块组织，只生成功能场景用例（正向/异常/边界/规则/回归），并自动附带「冒烟测试」模块。</template>
+                  </div>
+                </template>
+                <el-icon class="hint-icon"><QuestionFilled /></el-icon>
+              </el-tooltip>
+            </span>
+          </template>
           <el-checkbox-group v-model="genForm.formats">
             <el-checkbox value="md">
               <el-tag type="primary" size="small">Markdown (.md)</el-tag>
@@ -721,13 +874,43 @@
             <el-checkbox value="xmind" style="margin-left:16px">
               <el-tag type="warning" size="small">XMind (.xmind)</el-tag>
             </el-checkbox>
-            <el-checkbox value="excel" style="margin-left:16px">
+            <el-checkbox v-if="genForm.gen_mode !== 'points'" value="excel" style="margin-left:16px">
               <el-tag type="success" size="small">Excel (.xlsx)</el-tag>
             </el-checkbox>
           </el-checkbox-group>
-          <div style="font-size:12px;color:#909399;margin-top:4px">
-            Markdown 便于阅读，XMind 和 Excel 可直接用办公软件打开
-          </div>
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span class="lbl-tip">自动覆盖补充
+              <el-tooltip placement="top">
+                <template #content>
+                  <div style="max-width:300px;line-height:1.6">{{ genForm.gen_mode === 'points' ? '生成测试点后自动再做一轮覆盖自检，逐模块补充缺失的异常/边界/规则测试点；覆盖更全但会多一次 AI 调用、耗时与用量上升，追求速度可关闭。' : '生成后自动再做一轮覆盖自检，逐模块补充缺失的异常/边界/规则场景；覆盖更全但会多一次 AI 调用、耗时与用量上升，追求速度可关闭。' }}</div>
+                </template>
+                <el-icon class="hint-icon"><QuestionFilled /></el-icon>
+              </el-tooltip>
+            </span>
+          </template>
+          <el-switch v-model="genForm.auto_coverage_check" />
+        </el-form-item>
+        <el-form-item>
+          <template #label>
+            <span class="lbl-tip">指定测试范围
+              <el-tooltip placement="top">
+                <template #content>
+                  <div style="max-width:320px;line-height:1.6">留空则对整份需求全量生成。填写后 AI 在识别模块与拆解需求点时只保留范围内内容，范围外不建兜底、不额外生成用例；若范围内没匹配到任何模块，任务会直接失败（不会偷偷回退全量）。建议措辞贴近文档标题/用词。</div>
+                </template>
+                <el-icon class="hint-icon"><QuestionFilled /></el-icon>
+              </el-tooltip>
+            </span>
+          </template>
+          <el-input
+            v-model="genForm.scope_instruction"
+            type="textarea"
+            :rows="2"
+            maxlength="1000"
+            show-word-limit
+            placeholder="可选。限定本次只针对哪些需求点/模块生成，例如：只针对「模型点赞」这个需求点；只测登录和会员购买相关功能"
+          />
         </el-form-item>
       </el-form>
 
@@ -735,6 +918,7 @@
         <div class="gen-progress-header">
           <el-icon class="spin"><Loading /></el-icon>
           <span class="gen-stage-text">{{ genStage }}</span>
+          <span class="gen-elapsed">已耗时 {{ genElapsedText }}</span>
           <span class="gen-pct">{{ genPercent }}%</span>
         </div>
         <el-progress
@@ -747,24 +931,59 @@
           :duration="6"
           style="margin-top:8px"
         />
-        <div style="font-size:11px;color:#909399;margin-top:6px;text-align:center">
-          大文件解析 + AI 生成约需 1-3 分钟，点「取消生成」可中止
+        <div style="font-size:11px;color:#909399;margin-top:6px;text-align:center;line-height:1.7">
+          <div>耗时主要取决于需求规模：单个中小文档约 5~10 分钟；多文档 / 十余个模块 / 含需求图片通常 15~40 分钟；更大规模可能超过 1 小时</div>
+          <div>开启「自动覆盖补充」会多跑一轮 AI（最多 8 个模块），耗时明显上升；单次 AI 调用最长约 6 分钟，进度条短暂停住多是在等模型返回，不是卡死</div>
+          <div>「取消生成」会停掉尚未开始的模块、已生成的部分保留入库（标为「已取消」），正在跑的 AI 调用等它自然返回后才停；「收起面板」只隐藏这个提示，任务在后台继续跑完。关闭弹窗或切菜单都不会中断任务</div>
         </div>
       </div>
 
       <template #footer>
-        <el-button
-          v-if="generating"
-          type="danger"
-          plain
-          @click="cancelGenerate"
-        >
-          取消生成
-        </el-button>
+        <template v-if="generating">
+          <el-button
+            type="danger"
+            plain
+            :loading="cancelRequested"
+            @click="cancelGenerate"
+          >
+            {{ cancelRequested ? '正在取消...' : '取消生成' }}
+          </el-button>
+          <el-button plain @click="closeGenerateTip">收起面板</el-button>
+        </template>
         <el-button v-else @click="genDialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="generating" @click="doGenerate" :disabled="generating">
           {{ generating ? '生成中...' : '开始生成' }}
         </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 测试点新增/编辑对话框（大点与小点共用一套表单） -->
+    <el-dialog v-model="pointFormVisible" :title="pointFormTitle" width="520px" :close-on-click-modal="false">
+      <el-form :model="pointForm" :rules="pointFormRules" ref="pointFormRef" label-width="88px">
+        <el-form-item v-if="pointFormMode === 'addBig'" label="所属模块" prop="module">
+          <el-select v-model="pointForm.module" allow-create filterable placeholder="选择或输入模块名" style="width:100%">
+            <el-option v-for="m in (current?.modules || [])" :key="m.name" :label="m.name" :value="m.name" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="pointForm.parentText" label="上级大点">
+          <span style="color:#606266;font-size:13px">{{ pointForm.parentText }}</span>
+        </el-form-item>
+        <el-form-item label="内容" prop="text">
+          <el-input
+            v-model="pointForm.text"
+            type="textarea" :rows="2" maxlength="200" show-word-limit
+            placeholder="一句话说明要验证什么，如：重复点赞被拦截"
+          />
+        </el-form-item>
+        <el-form-item v-if="pointSceneVisible" label="场景">
+          <el-select v-model="pointForm.scene" style="width:100%">
+            <el-option v-for="s in ['正向', '异常', '边界', '规则', '回归']" :key="s" :label="s" :value="s" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="pointFormVisible = false">取消</el-button>
+        <el-button type="primary" :loading="pointFormSaving" @click="savePointForm">保存</el-button>
       </template>
     </el-dialog>
 
@@ -778,6 +997,12 @@
           </el-tag>
         </el-descriptions-item>
         <el-descriptions-item label="类型">{{ detailCase?.type }}</el-descriptions-item>
+        <el-descriptions-item label="场景类型">
+          <el-tag
+            size="small" effect="plain"
+            :type="detailCase?.case_type === '异常' ? 'danger' : detailCase?.case_type === '边界' ? 'warning' : detailCase?.case_type === '规则' ? 'info' : detailCase?.case_type === '回归' ? 'info' : 'success'"
+          >{{ detailCase?.case_type || '正向' }}</el-tag>
+        </el-descriptions-item>
         <el-descriptions-item v-if="detailCase?.test_method" label="测试方法">
           <el-tag type="success" size="small">{{ detailCase?.test_method }}</el-tag>
         </el-descriptions-item>
@@ -823,7 +1048,7 @@
           </el-col>
         </el-row>
         <el-row :gutter="16">
-          <el-col :span="8">
+          <el-col :span="6">
             <el-form-item label="优先级" prop="priority">
               <el-select v-model="caseForm.priority" style="width:100%">
                 <el-option label="P0 - 核心" value="P0" />
@@ -832,7 +1057,7 @@
               </el-select>
             </el-form-item>
           </el-col>
-          <el-col :span="8">
+          <el-col :span="6">
             <el-form-item label="用例类型">
               <el-select v-model="caseForm.type" style="width:100%">
                 <el-option label="功能测试" value="功能测试" />
@@ -841,7 +1066,18 @@
               </el-select>
             </el-form-item>
           </el-col>
-          <el-col :span="8">
+          <el-col :span="6">
+            <el-form-item label="场景类型">
+              <el-select v-model="caseForm.case_type" style="width:100%">
+                <el-option label="正向" value="正向" />
+                <el-option label="异常" value="异常" />
+                <el-option label="边界" value="边界" />
+                <el-option label="规则" value="规则" />
+                <el-option label="回归" value="回归" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
             <el-form-item label="测试方法">
               <el-select v-model="caseForm.test_method" clearable placeholder="可选" style="width:100%">
                 <el-option label="等价类划分" value="等价类划分" />
@@ -908,6 +1144,8 @@
           <el-form-item label="需求来源">
             <el-radio-group v-model="diffForm.sourceType">
               <el-radio value="file">上传文档</el-radio>
+              <el-radio value="folder">需求文件夹</el-radio>
+              <el-radio value="path">本机路径</el-radio>
               <el-radio value="text">手动输入</el-radio>
             </el-radio-group>
           </el-form-item>
@@ -928,12 +1166,93 @@
             </el-upload>
             <el-alert v-if="diffUploadError" :title="diffUploadError" type="error" show-icon :closable="false" style="margin-top:8px" />
           </el-form-item>
+          <el-form-item v-else-if="diffForm.sourceType === 'folder'" label="新版文件夹">
+            <div style="width:100%">
+              <el-button @click="pickFolder('diff')">
+                <el-icon style="margin-right:6px"><FolderOpened /></el-icon>选择文件夹
+              </el-button>
+              <el-button v-if="diffFolder.files.length" link type="danger" @click="clearFolder('diff')">清空</el-button>
+              <div style="font-size:12px;color:#909399;margin-top:6px">
+                <template v-if="diffFolder.files.length">
+                  已选 {{ diffFolder.files.length }} 个可解析文档（约 {{ (diffFolder.bytes / 1024).toFixed(0) }}KB）
+                  <span v-if="diffFolder.images.length">，含 {{ diffFolder.images.length }} 张图片一起分析</span>
+                  <span v-if="diffFolder.skipped">，忽略 {{ diffFolder.skipped }} 个不支持文件</span>
+                </template>
+                <template v-else>选择存放新版需求的整个目录；目录内图片会自动纳入对比</template>
+              </div>
+              <div v-if="diffFolder.files.length" style="margin-top:4px">
+                <el-tag v-for="n in folderPreview(diffFolder)" :key="n" size="small" style="margin:2px 4px 0 0">{{ n }}</el-tag>
+                <span v-if="diffFolder.files.length > 6" style="font-size:12px;color:#909399">等 {{ diffFolder.files.length }} 个</span>
+              </div>
+            </div>
+            <input
+              ref="diffFolderInput"
+              type="file"
+              webkitdirectory
+              multiple
+              style="display:none"
+              @change="onFolderSelected('diff', $event)"
+            />
+          </el-form-item>
+          <el-form-item v-else-if="diffForm.sourceType === 'path'" label="本机路径">
+            <el-input v-model="diffForm.local_path" placeholder="新版需求文件夹或文档的绝对路径">
+              <template #append>
+                <el-button :loading="pathChecking" @click="checkLocalPath('diff')">检测</el-button>
+              </template>
+            </el-input>
+            <div v-if="diffPathInfo" style="font-size:12px;color:#67c23a;margin-top:6px">
+              <template v-if="diffPathInfo.is_dir">
+                文件夹可解析：{{ diffPathInfo.files.length }} 个需求文档
+                <span v-if="(diffPathInfo.image_paths || []).length">，{{ diffPathInfo.image_paths.length }} 张图片</span>
+              </template>
+              <template v-else-if="diffPathInfo.is_image">图片可解析：{{ diffPathInfo.path }}（将由视觉模型解读）</template>
+              <template v-else>文档可解析：{{ diffPathInfo.files[0].path }}</template>
+            </div>
+          </el-form-item>
           <el-form-item v-else label="新文档内容">
             <el-input
               v-model="diffForm.content"
               type="textarea"
               :rows="8"
               placeholder="粘贴新版需求文档内容..."
+            />
+          </el-form-item>
+          <el-form-item label="需求图片">
+            <div style="width:100%">
+              <el-button @click="pickImages('diff')">
+                <el-icon style="margin-right:6px"><Picture /></el-icon>选择图片
+              </el-button>
+              <el-button v-if="diffImages.files.length" link type="danger" @click="clearImages('diff')">清空</el-button>
+              <div style="font-size:12px;color:#909399;margin-top:6px">
+                <template v-if="diffImages.files.length">
+                  已选 {{ diffImages.files.length }} 张新版图片（约 {{ (diffImages.bytes / 1024).toFixed(0) }}KB）
+                  <span v-if="diffImages.skipped">，忽略 {{ diffImages.skipped }} 张不支持图片</span>
+                </template>
+                <template v-else>可附新版原型图 / 界面截图，与需求来源一起参与变更对比</template>
+              </div>
+              <div v-if="diffImages.files.length" class="image-thumb-row">
+                <el-image
+                  v-for="im in diffImages.files.slice(0, 8)"
+                  :key="im.url"
+                  :src="im.url"
+                  :alt="im.name"
+                  fit="cover"
+                  class="image-thumb"
+                />
+                <span v-if="diffImages.files.length > 8" style="font-size:12px;color:#909399">等 {{ diffImages.files.length }} 张</span>
+              </div>
+              <div style="font-size:12px;color:#909399;margin-top:4px">
+                图片经视觉模型解读为文字后参与差异分析，因此原型 / 截图的变更也能识别出影响模块；
+                目录方式里已存在的图片会自动纳入，不必重复选择
+              </div>
+            </div>
+            <input
+              ref="diffImageInput"
+              type="file"
+              accept="image/*"
+              multiple
+              style="display:none"
+              @change="onImageSelected('diff', $event)"
             />
           </el-form-item>
         </el-form>
@@ -1077,7 +1396,7 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { aiCaseApi, documentApi } from '../api'
+import { aiCaseApi, documentApi, readApiError } from '../api'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useAuthStore } from '../stores/auth'
 import WorkspaceRequired from '../components/WorkspaceRequired.vue'
@@ -1102,20 +1421,142 @@ const diffNewContent     = ref('')          // 解析后的新文档文本
 const diffForm = ref({
   sourceType: 'file',
   document_path: '',
+  local_path: '',
   content: '',
+  image_paths: [],
 })
 
+// ── 需求来源公共逻辑（单文件 / 需求文件夹 / 本机路径 / 手动输入 + 图片）─────────
+const ALLOWED_DOC_EXTS = ['.pdf','.docx','.doc','.xlsx','.xls','.txt','.md','.html','.htm','.csv','.json','.pptx','.js','.mjs','.cjs']
+const MAX_FILE_MB = 20
+// 图片上限与后端 document_parser 保持一致（单张 5MB、单次解读 100 张）
+const IMAGE_EXTS = ['.png','.jpg','.jpeg','.gif','.webp','.bmp']
+const MAX_IMAGE_MB = 5
+const MAX_IMAGES = 100
+const extOf = (name) => '.' + String(name || '').split('.').pop().toLowerCase()
+const isImageExt = (ext) => IMAGE_EXTS.includes(ext)
+
+const genFolderInput = ref(null)
+const diffFolderInput = ref(null)
+const genImageInput = ref(null)
+const diffImageInput = ref(null)
+const genFolder = ref({ files: [], images: [], skipped: 0, bytes: 0 })
+const diffFolder = ref({ files: [], images: [], skipped: 0, bytes: 0 })
+const genImages = ref({ files: [], skipped: 0, bytes: 0 })
+const diffImages = ref({ files: [], skipped: 0, bytes: 0 })
+const genPathInfo = ref(null)
+const diffPathInfo = ref(null)
+const pathChecking = ref(false)
+
+const folderPreview = (f) => f.files.slice(0, 6).map(x => x.name)
+
+const pickFolder = (which) => {
+  (which === 'diff' ? diffFolderInput : genFolderInput).value?.click()
+}
+
+const revokeImageUrls = (state) => {
+  (state.value?.files || []).forEach(x => { if (x.url) URL.revokeObjectURL(x.url) })
+}
+
+const clearFolder = (which) => {
+  // folder.images 是原生 File，没有 objectURL，不需回收
+  const target = which === 'diff' ? diffFolder : genFolder
+  target.value = { files: [], images: [], skipped: 0, bytes: 0 }
+}
+
+const pickImages = (which) => {
+  (which === 'diff' ? diffImageInput : genImageInput).value?.click()
+}
+
+const clearImages = (which) => {
+  const target = which === 'diff' ? diffImages : genImages
+  revokeImageUrls(target)
+  target.value = { files: [], skipped: 0, bytes: 0 }
+}
+
+/** 手动附加的需求图片：前端先做格式/体积过滤，超额计入 skipped，不拦成错 */
+const onImageSelected = (which, ev) => {
+  const list = Array.from(ev.target.files || [])
+  const target = which === 'diff' ? diffImages : genImages
+  const picked = [...target.value.files]
+  let skipped = target.value.skipped
+  for (const f of list) {
+    if (!isImageExt(extOf(f.name))) { skipped++; continue }
+    if (!f.size || f.size > MAX_IMAGE_MB * 1024 * 1024) { skipped++; continue }
+    // 同名同体积不重复添加（用户可能分多次选到同一张图）
+    if (picked.some(x => x.name === f.name && x.size === f.size)) continue
+    if (picked.length >= MAX_IMAGES) { skipped++; continue }
+    picked.push({ file: f, name: f.name, size: f.size, url: URL.createObjectURL(f) })
+  }
+  target.value = { files: picked, skipped, bytes: picked.reduce((s, x) => s + x.size, 0) }
+  ev.target.value = ''
+}
+
+/** 选完文件夹只在前端做格式/体积过滤，不可解析文件计入 skipped，不拦成错；
+ *  图片归集到 folder.images，与文档同批上传，服务端会落到批次目录的 images/ 子目录 */
+const onFolderSelected = (which, ev) => {
+  const list = Array.from(ev.target.files || [])
+  const docs = []
+  const imgs = []
+  let skipped = 0
+  for (const f of list) {
+    const ext = extOf(f.name)
+    if (isImageExt(ext)) {
+      if (!f.size || f.size > MAX_IMAGE_MB * 1024 * 1024) { skipped++; continue }
+      if (imgs.length >= MAX_IMAGES) { skipped++; continue }
+      imgs.push(f)
+      continue
+    }
+    if (!ALLOWED_DOC_EXTS.includes(ext)) { skipped++; continue }
+    if (!f.size || f.size > MAX_FILE_MB * 1024 * 1024) { skipped++; continue }
+    docs.push(f)
+  }
+  const target = which === 'diff' ? diffFolder : genFolder
+  target.value = {
+    files: docs,
+    images: imgs,
+    skipped,
+    bytes: docs.reduce((s, x) => s + x.size, 0),
+  }
+  if (!docs.length && !imgs.length && list.length) {
+    ElMessage.warning(`该文件夹内 ${list.length} 个文件都无法解析，请确认含 PDF / Word / Markdown 等文档或 PNG / JPG 等图片`)
+  }
+  // 重置 input，保证再次选中同一目录时仍能触发 change
+  ev.target.value = ''
+}
+
+/** 检测本机需求路径（服务端只读校验，不复制不删除），并回写规范化路径 */
+const checkLocalPath = async (which) => {
+  const form = which === 'diff' ? diffForm : genForm
+  const info = which === 'diff' ? diffPathInfo : genPathInfo
+  const raw = (form.value.local_path || '').trim()
+  if (!raw) { ElMessage.warning('请先填写需求文件夹或文档路径'); return }
+  pathChecking.value = true
+  try {
+    const res = await documentApi.fromPath(raw)
+    info.value = res
+    form.value.local_path = res.path
+    const imgN = (res.image_paths || []).length
+    ElMessage.success(res.is_dir
+      ? `文件夹可用，共 ${res.files.length} 个需求文档` + (imgN ? `、${imgN} 张图片` : '')
+      : (res.is_image ? '图片可用，将由视觉模型解读' : '文档可用'))
+  } catch (e) {
+    info.value = null
+    ElMessage.error(e.response?.data?.detail || '路径检测失败')
+  } finally {
+    pathChecking.value = false
+  }
+}
+
 const handleDiffFileChange = (file) => {
-  const maxMB = 20
-  const ext = '.' + file.name.split('.').pop().toLowerCase()
-  const allowed = new Set(['.pdf','.docx','.doc','.xlsx','.xls','.txt','.md','.html','.htm','.csv','.json','.pptx'])
-  if (!allowed.has(ext)) {
+  const ext = extOf(file.name)
+  if (!ALLOWED_DOC_EXTS.includes(ext)) {
     diffUploadError.value = `不支持的格式 ${ext}`
     diffUploadRef.value?.clearFiles()
     return
   }
-  if (file.size > maxMB * 1024 * 1024) {
-    diffUploadError.value = `文件超过 ${maxMB}MB`
+  if (file.size > MAX_FILE_MB * 1024 * 1024) {
+    diffUploadError.value = `文件超过 ${MAX_FILE_MB}MB`
     diffUploadRef.value?.clearFiles()
     return
   }
@@ -1130,7 +1571,11 @@ const openDiffDialog = (r) => {
   diffNewContent.value = ''
   diffUploadedFile.value = null
   diffUploadError.value = ''
-  diffForm.value = { sourceType: 'file', document_path: '', content: '' }
+  diffFolder.value = { files: [], images: [], skipped: 0, bytes: 0 }
+  revokeImageUrls(diffImages)
+  diffImages.value = { files: [], skipped: 0, bytes: 0 }
+  diffPathInfo.value = null
+  diffForm.value = { sourceType: 'file', document_path: '', local_path: '', content: '', image_paths: [] }
   diffDialogVisible.value = true
 }
 
@@ -1140,35 +1585,98 @@ const doDiffCheck = async () => {
 
   let docPath = ''
   let inlineContent = ''
+  let imagePaths = []
+  const extraImages = diffImages.value.files
 
   if (diffForm.value.sourceType === 'file') {
-    if (!diffUploadedFile.value) {
-      ElMessage.warning('请先上传新版需求文档')
+    if (!diffUploadedFile.value && !extraImages.length) {
+      ElMessage.warning('请先上传新版需求文档或选择需求图片')
+      return
+    }
+    diffChecking.value = true
+    if (diffUploadedFile.value) {
+      try {
+        const uploadResult = await documentApi.upload(diffUploadedFile.value)
+        docPath = uploadResult.file_path || uploadResult.path || ''
+      } catch (e) {
+        ElMessage.error('文档上传失败: ' + (e.response?.data?.detail || e.message))
+        diffChecking.value = false
+        return
+      }
+    }
+  } else if (diffForm.value.sourceType === 'folder') {
+    if (!diffFolder.value.files.length && !diffFolder.value.images.length) {
+      ElMessage.warning('请先选择新版需求文件夹')
       return
     }
     diffChecking.value = true
     try {
-      const uploadResult = await documentApi.upload(diffUploadedFile.value)
-      docPath = uploadResult.file_path || uploadResult.path || ''
+      // 文档与图片同批上传，图片落到批次目录的 images/ 子目录
+      const docs = diffFolder.value.files
+      const imgs = diffFolder.value.images
+      const rels = [
+        ...docs.map(f => f.webkitRelativePath || f.name),
+        ...imgs.map(f => `images/${f.name}`),
+      ]
+      const up = await documentApi.uploadFolder([...docs, ...imgs], rels)
+      docPath = up.path
+      imagePaths = up.image_paths || []
     } catch (e) {
-      ElMessage.error('文档上传失败: ' + (e.response?.data?.detail || e.message))
+      ElMessage.error('文件夹上传失败: ' + (e.response?.data?.detail || e.message))
+      diffChecking.value = false
+      return
+    }
+  } else if (diffForm.value.sourceType === 'path') {
+    const raw = (diffForm.value.local_path || '').trim()
+    if (!raw) {
+      ElMessage.warning('请填写新版需求文件夹或文档路径')
+      return
+    }
+    diffChecking.value = true
+    try {
+      const imp = await documentApi.fromPath(raw)
+      // 本机单张图片：走图片解读通道，不能当文档路径传下去
+      if (imp.is_image) {
+        imagePaths = imp.image_paths || []
+      } else {
+        docPath = imp.path
+        imagePaths = imp.image_paths || []
+      }
+    } catch (e) {
+      ElMessage.error('路径检测失败: ' + (e.response?.data?.detail || e.message))
       diffChecking.value = false
       return
     }
   } else {
     inlineContent = diffForm.value.content
-    if (!inlineContent.trim()) {
-      ElMessage.warning('请输入新版需求文档内容')
+    if (!inlineContent.trim() && !extraImages.length) {
+      ElMessage.warning('请输入新版需求内容或选择需求图片')
       return
     }
     diffChecking.value = true
+  }
+
+  // 手动附加的图片单独成批上传，与文档来源合并去重后一起参与差异分析
+  if (extraImages.length) {
+    try {
+      const up2 = await documentApi.uploadImages(extraImages.map(x => x.file))
+      imagePaths = Array.from(new Set([...imagePaths, ...(up2.image_paths || [])]))
+    } catch (e) {
+      ElMessage.error('图片上传失败: ' + (e.response?.data?.detail || e.message))
+      diffChecking.value = false
+      return
+    }
   }
 
   try {
     const res = await aiCaseApi.diffCheck(diffTarget.value.id, {
       new_document_path: docPath || undefined,
       new_content: inlineContent || undefined,
+      image_paths: imagePaths,
     })
+
+    // 图片未被正确解读时不阻断流程，但要把原因说清楚
+    if (res.image_note) ElMessage.warning(res.image_note)
 
     if (!res.has_change) {
       ElMessage.info(res.message || '文档内容未发生变化，无需更新用例')
@@ -1183,9 +1691,10 @@ const doDiffCheck = async () => {
       return
     }
 
-    // 保存新文档内容，用于后续增量更新
+    // 保存新文档内容与图片路径，用于后续增量更新
     diffNewContent.value = inlineContent || ''
     diffForm.value.document_path = docPath
+    diffForm.value.image_paths = imagePaths
     diffResult.value = res.diff
     diffStep.value = 2
   } catch (e) {
@@ -1208,6 +1717,8 @@ const doIncrementalUpdate = async () => {
       ...(diffForm.value.document_path
         ? { new_document_path: diffForm.value.document_path }
         : { new_content: diffNewContent.value || diffForm.value.content }),
+      // diff 阶段确定的图片路径沿用，保证增量更新的需求口径一致
+      ...(diffForm.value.image_paths?.length ? { image_paths: diffForm.value.image_paths } : {}),
     }
     const result = await aiCaseApi.incrementalUpdate(diffTarget.value.id, payload)
     genPercent.value = 100
@@ -1252,11 +1763,33 @@ const activeModCaseCount = (mod) => {
   return (mod.cases || []).filter(c => c.status !== 'deprecated').length
 }
 
-/** 根据 showDeprecated 过滤模块内用例 */
-const visibleCases = (mod) => {
-  if (showDeprecated.value) return mod.cases || []
-  return (mod.cases || []).filter(c => c.status !== 'deprecated')
-}
+/**
+ * 各模块可见用例列表（按模块索引缓存）。
+ * 关键：必须用 computed 而非模板里直接调用 visibleCases(mod)，
+ * 否则每次组件重渲染（例如勾选触发 selectedCases 变化）都会返回全新数组引用，
+ * 导致 el-table 误判数据变化而重置选择状态，表现为复选框“点了没反应”。
+ */
+const visibleCasesByModule = computed(() => {
+  if (!current.value?.modules) return []
+  return current.value.modules.map(mod =>
+    showDeprecated.value ? (mod.cases || []) : (mod.cases || []).filter(c => c.status !== 'deprecated')
+  )
+})
+
+/** 模块测试点数：有小点按小点计，无小点（历史扁平数据）大点自身计 1，与后端统计口径一致 */
+const pointLeafCount = (mod) =>
+  (mod.points || []).reduce((s, p) => s + ((p.children || []).length || 1), 0)
+
+/** 当前记录测试点总数（测试点模式） */
+const activePointCount = computed(() => {
+  if (!current.value?.modules) return 0
+  return current.value.modules.reduce((sum, mod) => sum + pointLeafCount(mod), 0)
+})
+
+/** 测试点场景标签 → el-tag 颜色 */
+const pointSceneType = (scene) =>
+  scene === '异常' ? 'danger' : scene === '边界' ? 'warning'
+    : scene === '规则' || scene === '回归' ? 'info' : 'success'
 
 /** 当前记录有效用例总数 */
 const activeCaseCount = computed(() => {
@@ -1635,7 +2168,7 @@ const deleteOrphanCase = async (row) => {
 const genDialogVisible = ref(false)
 const genFormRef = ref(null)
 const uploadRef = ref(null)
-const uploadedFile = ref(null)
+const uploadedFiles = ref([])   // 「上传文档」模式下已通过校验的原生 File 数组（支持多选）
 const uploadError = ref('')
 const generating = ref(false)
 const genPercent = ref(0)
@@ -1644,18 +2177,66 @@ const genForm = ref({
   task_name: '',
   sourceType: 'file',
   document_path: '',
+  local_path: '',
   content: '',
-  formats: ['md', 'xmind'],
+  formats: ['xmind'],
+  auto_coverage_check: true,
+  scope_instruction: '',
+  gen_mode: 'cases',
 })
 const genRules = {
   task_name: [{ required: true, message: '请输入任务名称', trigger: 'blur' }],
   content: [{ required: false }],
 }
 
-// 用于取消正在进行的 AI 请求
+// 用于中止本次 HTTP 请求（只能中止上传/提交阶段的请求，中止不了已入队的后台任务）
 let _genAbortController = null
+// 当前后台生成任务的 record_id：占位记录返回后才有值，取消接口靠它定位任务。
+// 上传阶段还没提交后台任务时为 null，此时取消只能中止本地请求。
+const _activeGenRecordId = ref(null)
+// 已发出取消请求、正在等后端停下：期间按钮置 loading，避免重复点
+const cancelRequested = ref(false)
 
-const cancelGenerate = () => {
+// ---------- 已耗时计时 ----------
+// 生成动辄十几四十分钟，写死的时间区间骗不了人，改成如实报「已经过了多久」
+const genElapsedText = ref('00:00')
+let _genTickTimer = null
+const _fmtElapsed = (ms) => {
+  const s = Math.floor(ms / 1000)
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+}
+const _stopGenTimer = () => {
+  if (_genTickTimer) { clearInterval(_genTickTimer); _genTickTimer = null }
+}
+// generating 由真转假的出口很多（生成完成 / 失败 / 收起面板 / 校验未过提前 return），
+// 统一用 watch 收口，免得每处都补一次清理
+watch(generating, (v) => {
+  _stopGenTimer()
+  if (!v) return
+  const startAt = Date.now()
+  genElapsedText.value = '00:00'
+  _genTickTimer = setInterval(() => {
+    genElapsedText.value = _fmtElapsed(Date.now() - startAt)
+  }, 1000)
+})
+
+// 「收起面板」：不停任务，只把这个进度弹窗收起来，后台照常跑完并入库，
+// 列表仍标「生成中」，完成/失败/取消时通过轮询更新。真取消见 cancelGenerate。
+const closeGenerateTip = async () => {
+  try {
+    await ElMessageBox.confirm(
+      '收起面板不会停止生成：任务仍在后台继续跑，用例会正常入库。' +
+      '面板收起后，本页列表会一直标着「生成中」，完成或失败时会有提示。若想真正停下请点「取消生成」。',
+      '生成还在进行中',
+      {
+        confirmButtonText: '仍然收起',
+        cancelButtonText: '继续等待',
+        type: 'warning',
+      },
+    )
+  } catch {
+    return  // 用户选了「继续等待」
+  }
   if (_genAbortController) {
     _genAbortController.abort()
     _genAbortController = null
@@ -1664,8 +2245,60 @@ const cancelGenerate = () => {
   genPercent.value = 0
   genStage.value = '准备中...'
   disconnectGenWS()
-  ElMessage.info('已取消生成')
+  ElMessage.info('已收起进度提示，后台生成完成后用例会自动入库')
   genDialogVisible.value = false
+}
+
+// 「取消生成」：真取消。请求后端把状态置为 cancelling，生成侧在阶段边界与
+// 每个模块开跑前查到后停下，已完成的模块与文件照常保留入库（最终状态 cancelled）。
+// 协作式取消不会立刻停：正在飞的 AI 调用要等它自然返回，故这里不直接置 generating=false，
+// 而是等 ai_gen_cancelled 推送（或轮询）来收尾。
+const cancelGenerate = async () => {
+  try {
+    await ElMessageBox.confirm(
+      '取消后会停止尚未开始的模块，已经生成完成的部分会保留入库（状态标为「已取消」）。' +
+      '正在跑的 AI 调用会等它自然返回后才停，可能需要几十秒。确定取消吗？',
+      '取消生成',
+      { confirmButtonText: '确定取消', cancelButtonText: '继续生成', type: 'warning' },
+    )
+  } catch {
+    return  // 用户选了「继续生成」
+  }
+
+  // 后台任务还没建好（还在上传阶段）：没有 record_id 可取消，直接中止本地请求即可
+  if (!_activeGenRecordId.value) {
+    if (_genAbortController) { _genAbortController.abort(); _genAbortController = null }
+    generating.value = false
+    genPercent.value = 0
+    genStage.value = '准备中...'
+    disconnectGenWS()
+    genDialogVisible.value = false
+    ElMessage.info('已取消（尚未提交后台生成任务）')
+    return
+  }
+
+  cancelRequested.value = true
+  genStage.value = '已收到取消请求，正在等当前模块跑完后停止...'
+  try {
+    await aiCaseApi.cancelGenerate(_activeGenRecordId.value)
+    ElMessage.info('已请求取消，正在停止后续模块，已生成的部分会保留')
+  } catch (e) {
+    cancelRequested.value = false
+    const status = e.response?.status
+    const msg = e.response?.data?.detail || e.message || '取消失败'
+    // 409 = 任务其实早已到终态（失败/完成/已取消），只是本页面没同步到：
+    // 不该把它当错误吓人，而是刷新列表、收回「生成中」面板，让用户看到真实状态。
+    if (status === 409) {
+      ElMessage.info(msg || '该任务已结束，无需取消')
+      _activeGenRecordId.value = null
+      generating.value = false
+      disconnectGenWS()
+      await fetchRecords()
+    } else {
+      // 其它失败（网络等）：撤回 loading，让用户看到原因，面板保留可重试
+      ElMessage.error(msg)
+    }
+  }
 }
 
 // 用例详情
@@ -1686,9 +2319,41 @@ const { connect: _genConnect, disconnect: disconnectGenWS } = useWebSocket((msg)
   } else if (msg.type === 'ai_gen_done') {
     // 后台生成完成，刷新列表并关闭对话框
     genPercent.value = 100
-    genStage.value = `完成！共 ${msg.case_count} 条用例`
-    ElMessage.success(`生成成功！共 ${msg.case_count} 条用例`)
+    const _doneUnit = genForm.value.gen_mode === 'points' ? '个测试点' : '条用例'
+    genStage.value = `完成！共 ${msg.case_count} ${_doneUnit}`
+    ElMessage.success(`生成成功！共 ${msg.case_count} ${_doneUnit}`)
+    // 图片未能解读时（模型不支持视觉 / 体积超限）明确提醒用户
+    if (msg.image_note) ElMessage.warning(msg.image_note)
+    // 需求文件夹里有文件未纳入解析时，列出文件名提醒可能遗漏需求
+    if (Array.isArray(msg.skipped_files) && msg.skipped_files.length) {
+      const names = msg.skipped_files.slice(0, 5).map(s => s.path).filter(Boolean)
+      const more = msg.skipped_files.length > 5 ? ` 等 ${msg.skipped_files.length} 个` : ''
+      ElMessage.warning({
+        message: `有 ${msg.skipped_files.length} 个文件未纳入解析：${names.join('、')}${more}（详见导出 MD 的「未纳入解析的文件」）`,
+        duration: 8000,
+      })
+    }
     generating.value = false
+    cancelRequested.value = false
+    _activeGenRecordId.value = null
+    genDialogVisible.value = false
+    fetchRecords().then(() => {
+      const found = records.value.find(r => r.id === msg.record_id)
+      if (found) current.value = found
+    })
+    disconnectGenWS()
+  } else if (msg.type === 'ai_gen_cancelled') {
+    // 后台已协作式停下，已生成部分已入库：不抬 100%，只结束等待
+    genStage.value = msg.note ? `已取消：${msg.note}` : '已取消'
+    generating.value = false
+    cancelRequested.value = false
+    _activeGenRecordId.value = null
+    const cnt = msg.case_count || 0
+    if (cnt > 0) {
+      ElMessage.warning(`已取消，保留 ${cnt} 条已生成用例`)
+    } else {
+      ElMessage.info('已取消，未生成任何用例')
+    }
     genDialogVisible.value = false
     fetchRecords().then(() => {
       const found = records.value.find(r => r.id === msg.record_id)
@@ -1721,10 +2386,14 @@ const stats = computed(() => {
 // 当 WebSocket 断线时，通过轮询保证 generating 状态的记录最终能更新
 let _genPollTimer = null
 
+// generating / cancelling 都算“进行中”：取消中任务还在跑（等当前模块返回），
+// 轮询不能提前停，否则看不到它最终变成 cancelled。
+const _isGenActive = (s) => s === 'generating' || s === 'cancelling'
+
 function _startGenPolling() {
   if (_genPollTimer) return  // 已在轮询
   _genPollTimer = setInterval(async () => {
-    const hasGenerating = records.value.some(r => r.gen_status === 'generating')
+    const hasGenerating = records.value.some(r => _isGenActive(r.gen_status))
     if (!hasGenerating) {
       clearInterval(_genPollTimer)
       _genPollTimer = null
@@ -1740,14 +2409,25 @@ function _startGenPolling() {
           records.value[idx] = r
           if (current.value?.id === r.id) current.value = r
           if (r.gen_status === 'done') {
-            ElMessage.success(`「${r.task_name}」生成完成，共 ${r.case_count} 条用例`)
+            ElMessage.success(`「${r.task_name}」生成完成，共 ${r.case_count} ${r.gen_mode === 'points' ? '个测试点' : '条用例'}`)
           } else if (r.gen_status === 'failed') {
             ElMessage.error(`「${r.task_name}」生成失败`)
+          } else if (r.gen_status === 'cancelled') {
+            ElMessage.warning(`「${r.task_name}」已取消，保留 ${r.case_count || 0} 条已生成用例`)
+          }
+          // 正在生成的这条已到终态（WS 断线时的兜底）：把生成对话框从「生成中」收回，
+          // 否则「取消生成」按钮会残留，用户再点就会对一个已结束的任务发取消而报 409。
+          if (r.gen_status !== 'generating' && r.gen_status !== 'cancelling'
+              && _activeGenRecordId.value === r.id) {
+            generating.value = false
+            cancelRequested.value = false
+            _activeGenRecordId.value = null
+            disconnectGenWS()
           }
         }
       })
-      // 没有 generating 记录了，停止轮询
-      if (!records.value.some(r => r.gen_status === 'generating')) {
+      // 没有进行中的记录了，停止轮询
+      if (!records.value.some(r => _isGenActive(r.gen_status))) {
         clearInterval(_genPollTimer)
         _genPollTimer = null
       }
@@ -1755,25 +2435,37 @@ function _startGenPolling() {
   }, 5000)  // 每5秒轮询一次
 }
 
+// 请求序号：切换工作空间 / 初始化时会并发发起多次 list 请求，
+// 慢的那次（往往是 currentId 还没就绪时的空结果）若后返回，会把新结果覆盖成空列表，
+// 出现「详情有数据、左侧列表却空了」的错乱。用自增序号丢弃过期响应。
+let _fetchRecordsSeq = 0
 const fetchRecords = async () => {
+  const seq = ++_fetchRecordsSeq
   try {
     const data = await aiCaseApi.list(wsStore.currentId)
+    if (seq !== _fetchRecordsSeq) return   // 期间已发起更新的加载，丢弃这次过期结果
     records.value = data || []
-    if (records.value.length && !current.value) {
-      current.value = records.value[0]
+    if (records.value.length) {
+      // 当前选中记录不在新列表里（换了空间 / 被删）→ 回到列表首条，避免残留别的空间的详情
+      if (!current.value || !records.value.some(r => r.id === current.value.id)) {
+        current.value = records.value[0]
+      }
+    } else {
+      current.value = null
     }
-    // 有正在生成的记录，启动轮询兜底
-    if (records.value.some(r => r.gen_status === 'generating')) {
+    // 有正在生成（含取消中）的记录，启动轮询兜底
+    if (records.value.some(r => _isGenActive(r.gen_status))) {
       _startGenPolling()
     }
   } catch (e) {
-    ElMessage.error('加载失败: ' + (e.message || e))
+    if (seq === _fetchRecordsSeq) ElMessage.error('加载失败: ' + (e.message || e))
   }
 }
 
 const selectRecord = (r) => {
   current.value = r
   openModules.value = 0
+  selectedCases.value = {}   // 切换记录时清空勾选，避免残留跨记录的选中
 }
 
 const deleteRecord = async (r) => {
@@ -1793,28 +2485,57 @@ const deleteRecord = async (r) => {
 
 // ---------- 生成 ----------
 const openGenDialog = () => {
-  genForm.value = { task_name: '', sourceType: 'file', document_path: '', content: '', formats: ['md', 'xmind'] }
+  genForm.value = { task_name: '', sourceType: 'file', document_path: '', local_path: '', content: '', formats: ['xmind'], auto_coverage_check: true, scope_instruction: '', gen_mode: 'cases' }
   uploadError.value = ''
-  uploadedFile.value = null
+  uploadedFiles.value = []
+  uploadRef.value?.clearFiles?.()
+  genFolder.value = { files: [], images: [], skipped: 0, bytes: 0 }
+  revokeImageUrls(genImages)
+  genImages.value = { files: [], skipped: 0, bytes: 0 }
+  genPathInfo.value = null
   genDialogVisible.value = true
 }
 
-const handleFileChange = (file) => {
-  const maxMB = 20
-  const ext = '.' + file.name.split('.').pop().toLowerCase()
-  const allowed = new Set(['.pdf','.docx','.doc','.xlsx','.xls','.txt','.md','.html','.htm','.csv','.json','.pptx'])
-  if (!allowed.has(ext)) {
-    uploadError.value = `不支持的格式 ${ext}`
-    uploadRef.value?.clearFiles()
+const handleFileChange = (file, fileList) => {
+  const ext = extOf(file.name)
+  const rawSize = file.raw?.size || file.size || 0
+  if (!ALLOWED_DOC_EXTS.includes(ext)) {
+    uploadError.value = `不支持的格式 ${ext}（${file.name}）`
+    uploadRef.value?.handleRemove(file)
+    _rebuildUploadedFiles()
     return
   }
-  if (file.size > maxMB * 1024 * 1024) {
-    uploadError.value = `文件超过 ${maxMB}MB`
-    uploadRef.value?.clearFiles()
+  if (rawSize > MAX_FILE_MB * 1024 * 1024) {
+    uploadError.value = `${file.name} 超过 ${MAX_FILE_MB}MB`
+    uploadRef.value?.handleRemove(file)
+    _rebuildUploadedFiles()
     return
   }
   uploadError.value = ''
-  uploadedFile.value = file.raw
+  _rebuildUploadedFiles(fileList)
+}
+
+const handleFileRemove = (_file, fileList) => {
+  _rebuildUploadedFiles(fileList)
+}
+
+// 从 el-upload 的当前列表（或传入 fileList）重建已校验的原生文件数组；
+// 不传 fileList 时回退读取组件内部 uploadFiles，保证与界面显示一致。
+const _rebuildUploadedFiles = (fileList) => {
+  const list = fileList || uploadRef.value?.uploadFiles || []
+  uploadedFiles.value = list
+    .filter(f => f.raw && ALLOWED_DOC_EXTS.includes(extOf(f.name))
+      && (f.raw.size || 0) <= MAX_FILE_MB * 1024 * 1024)
+    .map(f => f.raw)
+}
+
+// 切到「测试点」：Excel 不适用，去掉 excel 勾选。
+// 自动覆盖补充对测试点同样适用（后端会补测试点而非用例），保持默认开启，不再强制关闭。
+const onGenModeChange = (val) => {
+  if (val === 'points') {
+    genForm.value.formats = genForm.value.formats.filter(f => f !== 'excel')
+    if (!genForm.value.formats.length) genForm.value.formats = ['xmind']
+  }
 }
 
 const doGenerate = async () => {
@@ -1827,43 +2548,121 @@ const doGenerate = async () => {
   generating.value = true
   genPercent.value = 0
   genStage.value = '准备中...'
+  cancelRequested.value = false
+  _activeGenRecordId.value = null
   _genAbortController = new AbortController()
   connectGenWS()
 
   try {
     let docPath = ''
+    let imagePaths = []
+    const extraImages = genImages.value.files
 
     if (genForm.value.sourceType === 'file') {
-      if (!uploadedFile.value) {
-        ElMessage.warning('请先上传需求文档')
+      const files = uploadedFiles.value
+      if (!files.length && !extraImages.length) {
+        ElMessage.warning('请先上传需求文档或选择需求图片')
+        generating.value = false
+        return
+      }
+      if (files.length === 1) {
+        genPercent.value = 5
+        genStage.value = '正在上传文档...'
+        const uploadResult = await documentApi.upload(files[0])
+        docPath = uploadResult.file_path || uploadResult.path || ''
+      } else if (files.length > 1) {
+        // 多文档：走批次目录上传，后端 parse_directory 合并为一份需求
+        genPercent.value = 5
+        genStage.value = `正在上传 ${files.length} 个文档...`
+        const up = await documentApi.uploadFolder(files, files.map(f => f.name))
+        docPath = up.path
+        imagePaths = up.image_paths || []
+      }
+    } else if (genForm.value.sourceType === 'folder') {
+      if (!genFolder.value.files.length && !genFolder.value.images.length) {
+        ElMessage.warning('请先选择需求文件夹')
         generating.value = false
         return
       }
       genPercent.value = 5
-      genStage.value = '正在上传文档...'
-      const uploadResult = await documentApi.upload(uploadedFile.value)
-      docPath = uploadResult.file_path || uploadResult.path || ''
+      genStage.value = `正在上传需求文件夹（${genFolder.value.files.length} 个文档、${genFolder.value.images.length} 张图片）...`
+      // 文档与图片同批上传，图片在服务端落到批次目录的 images/ 子目录
+      const docs = genFolder.value.files
+      const imgs = genFolder.value.images
+      const rels = [
+        ...docs.map(f => f.webkitRelativePath || f.name),
+        ...imgs.map(f => `images/${f.name}`),
+      ]
+      const up = await documentApi.uploadFolder([...docs, ...imgs], rels)
+      docPath = up.path
+      imagePaths = up.image_paths || []
+      if (up.skipped?.length) {
+        ElMessage.info(`已忽略 ${up.skipped.length} 个不可解析文件`)
+      }
+    } else if (genForm.value.sourceType === 'path') {
+      const raw = (genForm.value.local_path || '').trim()
+      if (!raw) {
+        ElMessage.warning('请填写需求文件夹或文档路径')
+        generating.value = false
+        return
+      }
+      genPercent.value = 5
+      genStage.value = '正在读取本机需求目录...'
+      const imp = await documentApi.fromPath(raw)
+      // 本机单张图片不能当作文档路径传递
+      if (imp.is_image) {
+        imagePaths = imp.image_paths || []
+      } else {
+        docPath = imp.path
+        imagePaths = imp.image_paths || []
+      }
     }
 
+    // 手动选的图片单独成批上传，与文档来源合并去重后一起送入需求分析
+    if (extraImages.length) {
+      genPercent.value = 5
+      genStage.value = `正在上传 ${extraImages.length} 张需求图片...`
+      const up2 = await documentApi.uploadImages(extraImages.map(x => x.file))
+      imagePaths = Array.from(new Set([...imagePaths, ...(up2.image_paths || [])]))
+    }
+
+    if (!docPath && !(genForm.value.content || '').trim() && !imagePaths.length) {
+      ElMessage.warning('请至少提供需求文档、需求文字或需求图片')
+      generating.value = false
+      return
+    }
+
+    // 测试点模式：不产 Excel；自动覆盖补充对两种模式都按开关透传（后端分派补用例/补测试点）
+    const _isPoints = genForm.value.gen_mode === 'points'
     const payload = {
       task_name: genForm.value.task_name,
-      formats: genForm.value.formats,
+      gen_mode: genForm.value.gen_mode,
+      formats: _isPoints ? genForm.value.formats.filter(f => f !== 'excel') : genForm.value.formats,
       workspace_id: wsStore.currentId || null,
-      ...(genForm.value.sourceType === 'file'
+      auto_coverage_check: genForm.value.auto_coverage_check,
+      ...(docPath
         ? { document_path: docPath }
         : { content: genForm.value.content }),
+      image_paths: imagePaths,
     }
+    // 仅填了范围指令时才携带，留空走原有全量链路
+    const scope = (genForm.value.scope_instruction || '').trim()
+    if (scope) payload.scope_instruction = scope
 
     // 后台任务模式：接口立即返回占位记录（gen_status=generating），
-    // 后续通过 WebSocket 的 ai_gen_done 事件得知真正完成
+    // 后续通过 WebSocket 的 ai_gen_done / ai_gen_cancelled 事件得知真正完成或取消
     const placeholder = await aiCaseApi.generate(payload, _genAbortController.signal)
+    // 记下 record_id：取消接口靠它定位后台任务（在此之前取消只能中止上传）
+    if (placeholder && placeholder.id) {
+      _activeGenRecordId.value = placeholder.id
+    }
     genPercent.value = 10
     genStage.value = '后台生成中，请稍候...'
     // 先把占位记录加入列表（显示"生成中"状态），等 ai_gen_done 时再刷新
     if (placeholder && placeholder.id) {
       await fetchRecords()
     }
-    // 不关对话框，等 ws 的 ai_gen_done 再关
+    // 不关对话框，等 ws 的 ai_gen_done / ai_gen_cancelled 再关
   } catch (e) {
     // AbortError 是用户主动取消，不显示错误
     if (e.name === 'CanceledError' || e.name === 'AbortError' || e.code === 'ERR_CANCELED') {
@@ -1878,66 +2677,36 @@ const doGenerate = async () => {
   }
 }
 
-// ---------- 优化 ----------
-const optimizeDialogVisible = ref(false)
-const optimizeTarget = ref(null)
-const optimizing = ref(false)
-
-const openOptimizeDialog = (r) => {
-  optimizeTarget.value = r
-  genPercent.value = 0
-  genStage.value = '准备中...'
-  optimizeDialogVisible.value = true
-}
-
-let _optAbortController = null
-
-const cancelOptimize = () => {
-  if (_optAbortController) {
-    _optAbortController.abort()
-    _optAbortController = null
-  }
-  optimizing.value = false
-  genPercent.value = 0
-  genStage.value = '准备中...'
-  disconnectGenWS()
-  ElMessage.info('已取消优化')
-  optimizeDialogVisible.value = false
-}
-
-const doOptimize = async () => {
-  if (!optimizeTarget.value) return
-  optimizing.value = true
-  genPercent.value = 0
-  genStage.value = '正在连接 AI...'
-  _optAbortController = new AbortController()
-  connectGenWS()
-  try {
-    const result = await aiCaseApi.optimize(optimizeTarget.value.id, _optAbortController.signal)
-    genPercent.value = 100
-    genStage.value = `优化完成！共 ${result.case_count} 条用例`
-    await new Promise(r => setTimeout(r, 600))
-    const diff = result.case_count - optimizeTarget.value.case_count
-    ElMessage.success(`优化成功！用例从 ${optimizeTarget.value.case_count} 条增至 ${result.case_count} 条（+${diff}）`)
-    optimizeDialogVisible.value = false
-    await fetchRecords()
-    const found = records.value.find(r => r.id === result.id)
-    if (found) current.value = found
-  } catch (e) {
-    if (e.name === 'CanceledError' || e.name === 'AbortError' || e.code === 'ERR_CANCELED') return
-    const msg = e.response?.data?.detail || e.message || '优化失败'
-    ElMessage.error(msg)
-  } finally {
-    optimizing.value = false
-    _optAbortController = null
-    disconnectGenWS()
-  }
-}
-
 // ---------- 下载 ----------
-const download = (id, format) => {
-  const url = aiCaseApi.downloadUrl(id, format)
-  window.open(url, '_blank')
+const _DL_MIME = {
+  md: 'text/markdown;charset=utf-8',
+  xmind: 'application/octet-stream',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+}
+const _DL_EXT = { md: '.md', xmind: '.xmind', xlsx: '.xlsx' }
+const downloading = ref('')   // 'md' | 'xmind' | ''
+
+/** 取回文件流再触发下载：不能 window.open，不带 Authorization 会被后端当成未登录（401） */
+const download = async (record, format) => {
+  if (!record || downloading.value) return
+  downloading.value = format
+  try {
+    const blob = await aiCaseApi.downloadBlob(record.id, format)
+    const name = `${(record.task_name || `用例_${record.id}`).replace(/[/\\]/g, '_')}${_DL_EXT[format] || ''}`
+    const url = URL.createObjectURL(new Blob([blob], { type: _DL_MIME[format] || 'application/octet-stream' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    setTimeout(() => URL.revokeObjectURL(url), 10000)
+    ElMessage.success(`已开始下载：${name}`)
+  } catch (e) {
+    ElMessage.error(`${(format || '').toUpperCase()} 下载失败：${await readApiError(e)}`)
+  } finally {
+    downloading.value = ''
+  }
 }
 
 const exportingExcel = ref(false)
@@ -1958,7 +2727,7 @@ const downloadExcel = async (record) => {
     setTimeout(() => URL.revokeObjectURL(url), 10000)
     ElMessage.success(`Excel 导出成功：${name}`)
   } catch (e) {
-    ElMessage.error('Excel 导出失败：' + (e.response?.data?.detail || e.message))
+    ElMessage.error('Excel 导出失败：' + await readApiError(e))
   } finally {
     exportingExcel.value = false
   }
@@ -1983,6 +2752,7 @@ const defaultCaseForm = () => ({
   module: '',
   priority: 'P1',
   type: '功能测试',
+  case_type: '正向',
   test_method: '',
   preconditions: '',
   stepsText: '',
@@ -2020,6 +2790,7 @@ const openEditCase = (row, moduleName) => {
     module: moduleName || '',
     priority: row.priority || 'P1',
     type: row.type || '功能测试',
+    case_type: row.case_type || '正向',
     test_method: row.test_method || '',
     preconditions: row.preconditions || '',
     stepsText: Array.isArray(row.steps) ? row.steps.join('\n') : (row.steps || ''),
@@ -2039,6 +2810,7 @@ const saveCaseForm = async () => {
     module:       caseForm.value.module,
     priority:     caseForm.value.priority,
     type:         caseForm.value.type,
+    case_type:    caseForm.value.case_type,
     test_method:  caseForm.value.test_method,
     preconditions: caseForm.value.preconditions,
     steps:        stepsTextToArray(caseForm.value.stepsText),
@@ -2083,11 +2855,165 @@ const deleteCaseItem = async (row, moduleName) => {
   }
 }
 
+// ---------- 测试点新增 / 编辑 / 删除（大点+小点） ----------
+const pointFormVisible = ref(false)
+const pointFormMode = ref('addBig')       // addBig | editBig | addChild | editChild
+const pointFormSaving = ref(false)
+const pointFormRef = ref(null)
+const pointForm = ref({ module: '', text: '', scene: '正向', pointId: '', parentId: '', parentText: '', hasChildren: false })
+const pointFormRules = {
+  text:   [{ required: true, message: '请输入测试点内容', trigger: 'blur' }],
+  module: [{ required: true, message: '请选择或输入所属模块', trigger: 'blur' }],
+}
+const pointFormTitle = computed(() => ({
+  addBig: '新增大点', editBig: '编辑大点', addChild: '新增小点', editChild: '编辑小点',
+}[pointFormMode.value] || '测试点'))
+// 大点带小点时是分组主题，场景由小点承载，不展示场景选择
+const pointSceneVisible = computed(() =>
+  pointFormMode.value !== 'editBig' || !pointForm.value.hasChildren)
+
+const openAddBigPoint = (moduleName) => {
+  pointForm.value = { module: moduleName || current.value?.modules?.[0]?.name || '', text: '', scene: '正向', pointId: '', parentId: '', parentText: '', hasChildren: false }
+  pointFormMode.value = 'addBig'
+  pointFormVisible.value = true
+}
+const openEditBigPoint = (p, moduleName) => {
+  pointForm.value = { module: moduleName, text: p.text || '', scene: p.scene || '正向', pointId: p.id, parentId: '', parentText: '', hasChildren: !!(p.children || []).length }
+  pointFormMode.value = 'editBig'
+  pointFormVisible.value = true
+}
+const openAddChildPoint = (p, moduleName) => {
+  pointForm.value = { module: moduleName, text: '', scene: '正向', pointId: '', parentId: p.id, parentText: `${p.id} ${p.text}`, hasChildren: true }
+  pointFormMode.value = 'addChild'
+  pointFormVisible.value = true
+}
+const openEditChildPoint = (c, p, moduleName) => {
+  pointForm.value = { module: moduleName, text: c.text || '', scene: c.scene || '正向', pointId: c.id, parentId: p.id, parentText: `${p.id} ${p.text}`, hasChildren: true }
+  pointFormMode.value = 'editChild'
+  pointFormVisible.value = true
+}
+
+/** 用后端返回的最新记录刷新预览与左侧列表（与用例 CRUD 同构） */
+const _applyPointResult = (result) => {
+  current.value = result
+  const idx = records.value.findIndex(r => r.id === result.id)
+  if (idx !== -1) records.value[idx] = result
+}
+
+const savePointForm = async () => {
+  await pointFormRef.value?.validate()
+  pointFormSaving.value = true
+  const f = pointForm.value
+  try {
+    let result
+    if (pointFormMode.value === 'addBig') {
+      result = await aiCaseApi.addPoint(current.value.id, { module: f.module, text: f.text, scene: f.scene })
+      ElMessage.success('大点已新增')
+    } else if (pointFormMode.value === 'addChild') {
+      result = await aiCaseApi.addPoint(current.value.id, { module: f.module, parent_id: f.parentId, text: f.text, scene: f.scene })
+      ElMessage.success('小点已新增')
+    } else if (pointFormMode.value === 'editBig') {
+      const payload = f.hasChildren ? { text: f.text } : { text: f.text, scene: f.scene }
+      result = await aiCaseApi.updatePoint(current.value.id, f.pointId, payload, f.module)
+      ElMessage.success('大点已更新')
+    } else {
+      result = await aiCaseApi.updatePoint(current.value.id, f.pointId, { text: f.text, scene: f.scene }, f.module)
+      ElMessage.success('小点已更新')
+    }
+    pointFormVisible.value = false
+    _applyPointResult(result)
+  } catch (e) {
+    ElMessage.error(e.response?.data?.detail || e.message || '保存失败')
+  } finally {
+    pointFormSaving.value = false
+  }
+}
+
+const deletePointItem = async (p, moduleName, isChild) => {
+  const kidCount = (p.children || []).length
+  const msg = isChild
+    ? `确认删除小点「${p.text}」？此操作不可恢复。`
+    : kidCount
+      ? `确认删除大点「${p.text}」及其 ${kidCount} 个小点？此操作不可恢复。`
+      : `确认删除测试点「${p.text}」？此操作不可恢复。`
+  try {
+    await ElMessageBox.confirm(msg, '删除确认',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消', confirmButtonClass: 'el-button--danger' })
+    const result = await aiCaseApi.deletePoint(current.value.id, p.id, moduleName)
+    ElMessage.success('测试点已删除')
+    _applyPointResult(result)
+  } catch (e) {
+    if (e !== 'cancel') ElMessage.error(e.response?.data?.detail || e.message || '删除失败')
+  }
+}
+
 // ---------- 模块用例多选 ----------
 const selectedCases = ref({})  // { [moduleIndex]: row[] }
+const batchDeletingAll = ref(false)
+
+// 各模块表格实例（用于跨模块「清空选择」时同步取消复选框勾选）
+const _modTableRefs = {}
+const setModTableRef = (mi, el) => {
+  if (el) _modTableRefs[mi] = el
+  else delete _modTableRefs[mi]
+}
+
+/** 跨模块累计选中的用例总数 */
+const totalSelected = computed(() =>
+  Object.values(selectedCases.value).reduce((n, rows) => n + (rows?.length || 0), 0)
+)
 
 const onSelectionChange = (moduleIndex, rows) => {
   selectedCases.value = { ...selectedCases.value, [moduleIndex]: rows }
+}
+
+/** 清空所有模块的勾选状态 */
+const clearAllSelection = () => {
+  Object.values(_modTableRefs).forEach(t => t?.clearSelection?.())
+  selectedCases.value = {}
+}
+
+/** 跨模块批量删除：一次性删除所有模块中勾选的用例 */
+const batchDeleteAllSelected = async () => {
+  if (!current.value) return
+  const entries = Object.entries(selectedCases.value)
+    .map(([mi, rows]) => ({
+      mod: current.value.modules?.[Number(mi)],
+      rows: rows || [],
+    }))
+    .filter(e => e.rows.length)
+  if (!entries.length) return
+
+  const total = entries.reduce((n, e) => n + e.rows.length, 0)
+  const detail = entries.map(e => `「${e.mod?.name || '未知模块'}」${e.rows.length} 条`).join('、')
+  try {
+    await ElMessageBox.confirm(
+      `确认跨模块批量删除选中的 ${total} 条用例（${detail}）？此操作不可恢复。`,
+      '批量删除确认',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消', confirmButtonClass: 'el-button--danger' }
+    )
+  } catch { return }  // 用户取消
+
+  batchDeletingAll.value = true
+  try {
+    let result
+    for (const e of entries) {
+      for (const row of e.rows) {
+        result = await aiCaseApi.deleteCase(current.value.id, row.id)
+      }
+    }
+    ElMessage.success(`已删除 ${total} 条用例`)
+    clearAllSelection()
+    if (result) {
+      current.value = result
+      const idx = records.value.findIndex(r => r.id === result.id)
+      if (idx !== -1) records.value[idx] = result
+    }
+  } catch (e) {
+    ElMessage.error(e.response?.data?.detail || e.message || '删除失败')
+  } finally {
+    batchDeletingAll.value = false
+  }
 }
 
 const batchDeleteCases = async (moduleIndex, moduleName) => {
@@ -2125,10 +3051,16 @@ const formatDate = (str) => {
 }
 
 watch(() => wsStore.currentId, () => { fetchRecords() })
-onMounted(fetchRecords)
+// 等 App.vue 完成工作空间初始化（restoreFromSession + 自动选空间）后再首拉，
+// 否则首屏会以 currentId=null 发起请求，普通用户拿到空列表并与后续加载产生竞态。
+onMounted(async () => {
+  await wsStore.waitReady()
+  fetchRecords()
+})
 onUnmounted(() => {
   if (_genPollTimer)  { clearInterval(_genPollTimer);  _genPollTimer  = null }
   if (_tracPollTimer) { clearInterval(_tracPollTimer); _tracPollTimer = null }
+  _stopGenTimer()
 })
 </script>
 
@@ -2172,13 +3104,6 @@ onUnmounted(() => {
 .record-name { font-weight: 600; font-size: 14px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .record-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 
-/* 优化弹窗 */
-.optimize-info { }
-.optimize-tags {
-  display: flex; align-items: center; gap: 6px;
-  flex-wrap: wrap; margin-top: 12px;
-}
-.tag-label { font-size: 12px; color: #606266; flex-shrink: 0; }
 .record-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .record-count { font-size: 12px; color: #409eff; }
 .record-date { font-size: 12px; color: #909399; margin-left: auto; }
@@ -2192,6 +3117,20 @@ onUnmounted(() => {
   color: #606266;
 }
 .modules-stat { flex: 1; }
+
+/* 跨模块批量删除工具栏 */
+.batch-del-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 12px;
+  flex-shrink: 0;
+}
+.batch-del-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f56c6c;
+}
 
 /* 废弃模块折叠项整体置灰 */
 .deprecated-module { opacity: 0.65; }
@@ -2240,8 +3179,21 @@ onUnmounted(() => {
   border-left: 1px solid #e4e7ed;
 }
 .modules-preview { max-height: 560px; overflow-y: auto; }
+.points-preview { max-height: 560px; overflow-y: auto; }
 .mod-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .mod-badge { margin-left: 4px; }
+.point-list { display: flex; flex-direction: column; gap: 6px; padding: 2px 4px; }
+.point-item { display: flex; align-items: baseline; gap: 8px; font-size: 13px; line-height: 1.6; }
+.point-id { color: #909399; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.point-text { color: #303133; }
+/* 大点+小点两级结构：大点加粗做分组头，小点缩进并带左侧引导线 */
+.point-group { display: flex; flex-direction: column; gap: 4px; }
+.point-parent .point-text { font-weight: 600; }
+.point-child-count { color: #c0c4cc; font-size: 12px; flex-shrink: 0; }
+.point-children { display: flex; flex-direction: column; gap: 4px; margin-left: 14px; padding-left: 12px; border-left: 2px solid #e4e7ed; }
+/* 行内操作靠右，按钮压缩尺寸不撑高测试点行 */
+.point-actions { margin-left: auto; flex-shrink: 0; display: inline-flex; gap: 4px; }
+.point-actions .el-button { padding: 0; height: auto; font-size: 12px; }
 
 /* 覆盖度分析抽屉 */
 .coverage-panel { padding: 0 4px; }
@@ -2307,6 +3259,7 @@ onUnmounted(() => {
   margin-bottom: 2px;
 }
 .gen-stage-text { flex: 1; }
+.gen-elapsed { font-size: 12px; color: #909399; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .gen-pct { font-weight: 700; font-size: 15px; }
 .spin { animation: spin 1s linear infinite; flex-shrink: 0; }
 @keyframes spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }
@@ -2350,4 +3303,25 @@ onUnmounted(() => {
 .diff-changed-row  { background: #fdf6ec; }
 .diff-added-row    { background: #f0f9eb; }
 .diff-removed-row  { background: #fef0f0; text-decoration: line-through; color: #c0c4cc; }
+
+/* 需求图片缩略图 */
+.image-thumb-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.image-thumb {
+  width: 62px;
+  height: 62px;
+  border-radius: 4px;
+  border: 1px solid #dcdfe6;
+  background: #f5f7fa;
+  flex-shrink: 0;
+}
+/* 生成弹窗：标签旁的说明收进悬浮 tooltip，避免长段灰字把弹窗撑得过高 */
+.lbl-tip { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.hint-icon { color: #a8abb2; cursor: help; font-size: 14px; }
+.hint-icon:hover { color: #409eff; }
 </style>

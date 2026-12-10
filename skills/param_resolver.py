@@ -23,6 +23,45 @@ from loguru import logger
 _PLACEHOLDER = re.compile(r'\{\{(\w+)\(([^{}]*)\)\}\}')
 # 匹配 {{gvar:name}} 全局变量
 _GVAR = re.compile(r'\{\{gvar:(\w+)\}\}')
+# 整个值就是一个局部变量时走“类型保真”通道（见 resolve_str）
+_WHOLE_VAR = re.compile(r'\{\{var:(\w+)\}\}')
+
+
+class LiteralStr(str):
+    """标记「这段文本要原样发出去，不要再按 JSON 字面量转型」。
+
+    没标注类型的 CSV 单元格是纯文本，整体是一个占位符时会被 json.loads 顺手转成数字，
+    这是老行为（page=123 当数字发出）；一旦用户显式写了 age:str，
+    再推断成 123 就违背了他的意图——字符串 ID 接口会直接校验失败。
+    """
+    __slots__ = ()
+
+
+def _infer_json(text: str) -> Any:
+    """整体是占位符时按 JSON 字面量转型："42"→42、"true"→True、解不动就原样返回。"""
+    try:
+        return json.loads(text)
+    except Exception:
+        return text
+
+
+def _text_of(value: Any) -> str:
+    """把带类型的变量值塞进一段文本时的写法（混合场景，如 "t={{var:flag}}"）。
+
+    直接 str(True) 会发出 "True"、str(None) 会发出 "None"，服务端按 true/null 校验必挂，
+    所以这里统一走 JSON 字面量写法。
+    """
+    if isinstance(value, str):
+        return str(value)
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
 
 
 # ── 全局变量池同步读写（供执行器调用）────────────────────────────────────────
@@ -156,6 +195,16 @@ def _apply_fn(fn_name: str, raw_args: str) -> str:
         elif fn_name == 'lower':
             return (args[0] if args else '').lower()
 
+        elif fn_name in ('file_bytes', 'file_of_size'):
+            # 只产出一个 gen:<size> 引用，字节在真正发请求那一刻才生成，
+            # 否则用例里存一份 100MB 的假文件纯属浪费内存
+            from skills.attachment_store import build_gen_ref
+            ref, err = build_gen_ref(args)
+            if err:
+                logger.warning(f"param_resolver: {fn_name}({raw_args}): {err}")
+                return f'{{{{{fn_name}({raw_args})}}}}'
+            return ref
+
         else:
             logger.warning(f"param_resolver: unknown function '{fn_name}'")
             return f'{{{{{fn_name}({raw_args})}}}}'   # 未知函数原样保留
@@ -248,6 +297,12 @@ def _exec_custom_fn(fn_name: str, raw_args: str, custom_scripts: List[Dict]) -> 
     return r["result"] if r["ok"] else None
 
 
+# 变量值哨兵：把 {{var:x}} 先换成不含花括号的占位记号，最后一轮再还原。
+# 用 \x00 包起来 + 全局递增序号，正常文本里撞不上，也不会被 _PLACEHOLDER 误食。
+_VAR_TOKEN = re.compile(r'\x00#v(\d+)#\x00')
+_token_seq = iter(range(1, 1 << 60))
+
+
 def resolve_str(val: str, var_store: Optional[Dict] = None, custom_scripts: Optional[List] = None) -> Any:
     """
     解析单个字符串中的所有占位符：
@@ -255,16 +310,47 @@ def resolve_str(val: str, var_store: Optional[Dict] = None, custom_scripts: Opti
       {{var:name}}   当前执行链局部变量
       {{gvar:name}}  跨项目全局变量池
     支持嵌套（最多 8 层）
+
+    var_store 的值一律当纯文本，不参与二次求值：CSV 单元格、接口返回的 token
+    里如果写着 {{env(PATH)}}，真的求值下去就成“数据文件能读服务器环境变量”了。
+    函数占位符 {{fn(...)}} 仍按原样多层展开（那是用例模板自己的写法）。
+
+    但 var_store 的值可以带类型：数据集列名写了 uid:int / cfg:json / code:str 后，
+    存的就是 int / dict / LiteralStr，整个值就是一个 {{var:x}} 时按原类型传出去，
+    不再先转文本再猜类型。
     """
     if not isinstance(val, str) or '{{' not in val:
         return val
 
+    # 类型保真快通道：整个值就是一个局部变量占位符（严格全等，前后带空格的旧写法不走这里）
+    if var_store:
+        _m = _WHOLE_VAR.fullmatch(val)
+        if _m and _m.group(1) in var_store:
+            _v = var_store[_m.group(1)]
+            if isinstance(_v, LiteralStr):
+                return str(_v)
+            if isinstance(_v, str):
+                return _infer_json(_v)   # 没标类型的文本仍按旧行为转型
+            return _v
+
     original = val
     result = val
+    deferred: Dict[str, str] = {}
+
+    def _stash(value: str) -> str:
+        token = f'\x00#v{next(_token_seq)}#\x00'
+        deferred[token] = value
+        return token
+
+    def _expand_args(raw: str) -> str:
+        """函数入参里的变量要先落地，否则 {{md5(哨兵)}} 会去哈希哨兵本身。"""
+        if not deferred:
+            return raw
+        return _VAR_TOKEN.sub(lambda m: deferred.get(m.group(0), m.group(0)), raw)
 
     def _replace(m: re.Match) -> str:
         fn = m.group(1)
-        raw = m.group(2)
+        raw = _expand_args(m.group(2))
         original_placeholder = '{{' + fn + '(' + raw + ')}}'
         # 先试内置
         r = _apply_fn(fn, raw)
@@ -279,13 +365,14 @@ def resolve_str(val: str, var_store: Optional[Dict] = None, custom_scripts: Opti
 
     for _ in range(8):
         prev = result
-        # 替换 {{var:name}}（局部变量）
+        # 替换 {{var:name}}（局部变量）→ 哨兵，值延后到最后才写回
         if var_store:
-            result = re.sub(
-                r'\{\{var:(\w+)\}\}',
-                lambda m: str(var_store.get(m.group(1), m.group(0))),
-                result,
-            )
+            def _var_sub(m: re.Match) -> str:
+                name = m.group(1)
+                if name not in var_store:
+                    return m.group(0)
+                return _stash(_text_of(var_store[name]))
+            result = re.sub(r'\{\{var:(\w+)\}\}', _var_sub, result)
         # 替换 {{gvar:name}}（全局变量池）
         result = _GVAR.sub(
             lambda m: str(_gvar_cache.get(m.group(1), m.group(0))),
@@ -295,6 +382,11 @@ def resolve_str(val: str, var_store: Optional[Dict] = None, custom_scripts: Opti
         result = _PLACEHOLDER.sub(_replace, result)
         if result == prev:
             break
+
+    # 变量值写回：放在类型推断之前，保住“整个值就是一个变量且内容是 JSON”
+    # 时的转型行为（CSV 里的 page=123 仍应作为数字发出）。
+    for token, value in deferred.items():
+        result = result.replace(token, value)
 
     # 整体是占位符时做类型推断
     if original.strip().startswith('{{') and original.strip().endswith('}}') \
@@ -335,4 +427,7 @@ BUILTIN_FUNCTIONS = [
     {"value": "{{sha256(str)}}",        "desc": "SHA-256 哈希",                "category": "加密"},
     {"value": "{{upper(str)}}",         "desc": "转大写",                      "category": "字符串"},
     {"value": "{{lower(str)}}",         "desc": "转小写",                      "category": "字符串"},
+    {"value": "{{file_bytes(1024)}}",  "desc": "生成指定字节数的文件引用（文件参数用）", "category": "文件"},
+    {"value": "{{file_of_size('2m')}}", "desc": "按 512k / 2m / 1g 写法生成文件引用",  "category": "文件"},
+    {"value": "{{file_of_size('2m','big.pdf')}}", "desc": "同上并指定文件名（服务端校扩展名时用）", "category": "文件"},
 ]

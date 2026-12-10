@@ -257,6 +257,12 @@ class SkillLoader:
                     if '`' in value:
                         value = value.replace('`', '')
 
+                    # YAML 里 name: "xxx" 这类带引号的标量必须剥掉引号，否则技能名带引号，
+                    # 前端按名字匹配「用例生成」开关与技能目录时就永远对不上
+                    if (isinstance(value, str) and len(value) >= 2
+                            and value[0] == value[-1] and value[0] in ('"', "'")):
+                        value = value[1:-1].strip()
+
                     return value
 
         return None

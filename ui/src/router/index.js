@@ -13,26 +13,6 @@ const routes = [
     component: () => import('../views/Home.vue')
   },
   {
-    path: '/tasks',
-    name: 'Tasks',
-    component: () => import('../views/Tasks.vue')
-  },
-  {
-    path: '/cases',
-    name: 'Cases',
-    component: () => import('../views/Cases.vue')
-  },
-  {
-    path: '/execution',
-    name: 'Execution',
-    component: () => import('../views/Execution.vue')
-  },
-  {
-    path: '/reports',
-    name: 'Reports',
-    component: () => import('../views/Reports.vue')
-  },
-  {
     path: '/ai-cases',
     name: 'AiCases',
     component: () => import('../views/AiCases.vue')
@@ -71,6 +51,14 @@ const routes = [
     path: '/mock',
     name: 'Mock',
     component: () => import('../views/Mock.vue')
+  },
+  {
+    // 测试计划报告只读分享页：IM 通知卡片里的「查看报告」指向这里。
+    // 不登录也能看，靠链接里的签名令牌 st 鉴权（后端 /api/v1/shared/*）
+    path: '/share/plan-report/:id',
+    name: 'SharePlanReport',
+    component: () => import('../views/SharePlanReport.vue'),
+    meta: { public: true }
   }
 ]
 

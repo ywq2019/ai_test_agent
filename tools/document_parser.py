@@ -1,22 +1,32 @@
 """
 文档解析工具 - 支持 PDF / DOCX / TXT / MD / CSV / XLSX / HTML / PPTX / JSON
+支持单个文件，也支持一个「需求文件夹」（递归收集目录内全部可解析文档后合并）
+目录内的图片（原型图 / 界面截图 / 流程图）不参与文本合并，单独以 image_paths 交给视觉解读链路
 """
+import os
 import re
 import csv
 import json
+import html as _htmllib
+import base64
 from io import StringIO
 from pathlib import Path
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 from loguru import logger
 
 # ── 可选依赖，缺失时优雅降级 ──────────────────────────────────────────
 # pymupdf (fitz) 优先，中文 PDF 兼容性更好；不可用时降级到 PyPDF2
+# PyMuPDF ≥1.24 规范名是 pymupdf，fitz 已弃用（import 会打 FutureWarning），故优先新名、回退老名。
 try:
-    import fitz as _fitz  # pymupdf
+    import pymupdf as _fitz
     _HAS_FITZ = True
 except ImportError:
-    _fitz = None
-    _HAS_FITZ = False
+    try:
+        import fitz as _fitz  # 老版本 PyMuPDF 回退
+        _HAS_FITZ = True
+    except ImportError:
+        _fitz = None
+        _HAS_FITZ = False
 
 try:
     from PyPDF2 import PdfReader
@@ -79,6 +89,84 @@ def _detect_encoding(raw: bytes) -> str:
     return "latin-1"
 
 
+_NUM_RUN = re.compile(r"(\d+)")
+
+
+def _natural_key(text: str) -> list:
+    """自然排序 key：让 V1_02 排在 V1_10 前面，其余按字典序。
+
+    元素统一为 (类型, 数值, 文本) 三元组，避免 int 与 str 直接比较报错。
+    """
+    key = []
+    for part in _NUM_RUN.split(text.lower()):
+        if part == "":
+            continue
+        if part.isdigit():
+            key.append((0, int(part), ""))
+        else:
+            key.append((1, 0, part))
+    return key
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+
+
+def _scan_js_strings(src: str) -> List[str]:
+    r"""扫描 JS/TS 源码，抽取字符串字面量（'...' \"...\" \`...\`）的文本内容。
+
+    先剥离块注释，避免注释里的引号误吞代码；转义按 \\n \\t \\uXXXX 还原。
+    这是启发式解析，用于从「需求正文写在 js 里」的原型导出物中捞取文本，
+    不追求语法正确，只尽量还原人类可读内容。
+    """
+    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.DOTALL)
+    out: List[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if c in ('"', "'", "`"):
+            q = c
+            i += 1
+            buf: List[str] = []
+            closed = False
+            while i < n:
+                d = src[i]
+                if d == "\\":
+                    if i + 1 < n:
+                        nx = src[i + 1]
+                        if nx == "n":
+                            buf.append("\n")
+                        elif nx == "t":
+                            buf.append(" ")
+                        elif nx == "r":
+                            pass
+                        elif nx == "u" and len(src[i + 2:i + 6]) == 4 and all(
+                            ch in "0123456789abcdefABCDEF" for ch in src[i + 2:i + 6]
+                        ):
+                            try:
+                                buf.append(chr(int(src[i + 2:i + 6], 16)))
+                                i += 6
+                                continue
+                            except ValueError:
+                                buf.append(nx)
+                        else:
+                            buf.append(nx)
+                    i += 2
+                    continue
+                if d == q:
+                    closed = True
+                    i += 1
+                    break
+                buf.append(d)
+                i += 1
+            if closed:
+                s = "".join(buf)
+                if s.strip():
+                    out.append(s)
+            continue
+        i += 1
+    return out
+
+
 class DocumentParser:
     SUPPORTED = {
         ".pdf", ".docx", ".doc",
@@ -88,13 +176,256 @@ class DocumentParser:
         ".html", ".htm",
         ".pptx",
         ".json",
+        # 需求原型（Axure / 静态导出）常把正文写进 js 字符串，抽取文本后纳入
+        ".js", ".mjs", ".cjs",
     }
 
     def is_supported(self, file_path: str) -> bool:
         return Path(file_path).suffix.lower() in self.SUPPORTED
 
+    def is_supported_image(self, file_path: str) -> bool:
+        return Path(file_path).suffix.lower() in self.SUPPORTED_IMAGE_EXTS
+
+    # ── 需求文件夹 ────────────────────────────────────────────────────
+    # 需求常以「一个目录 + 多个 md/docx」的形式存放（例如按页面拆分的
+    # V1-ScanHub_01_总览.md、V1-ScanHub_02_首页.md）。这里递归收集目录内
+    # 全部可解析文件，逐个解析后合并为一份带来源标注的文本。
+    MAX_DIR_FILES = 300                      # 单个目录最多解析的文件数
+    MAX_DIR_CHARS = 400_000                  # 合并文本总量上限，超出截断
+    MAX_FILE_BYTES = 20 * 1024 * 1024        # 单个文件大小上限
+    MAX_DIR_IMAGES = 100                     # 单次需求最多解读的图片数（完整 PRD 交互图较多）
+    MAX_IMAGE_BYTES = 5 * 1024 * 1024        # 单张图片大小上限
+    MAX_IMAGES_TOTAL_BYTES = 120 * 1024 * 1024  # 图片原始字节总量上限（base64 后会膨胀 ~33%）
+    SUPPORTED_IMAGE_EXTS = {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+    }
+    _IMAGE_MEDIA_TYPES = {
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    }
+    _IGNORE_DIRS = {
+        "node_modules", "__pycache__", ".pytest_cache", ".venv", "venv",
+        "dist", "build", ".idea", ".vscode", "screenshots", "reports",
+    }
+
+    def collect_directory_files(self, dir_path: str) -> Tuple[List[Path], List[Path], List[Dict[str, Any]]]:
+        """递归收集目录内可解析文档与需求图片。
+
+        返回 (文档列表, 图片列表, 被跳过文件的 [{path, reason}] 明细)。
+        图片不参与文本合并，只作为视觉解读素材交给调用方。
+        """
+        root = Path(dir_path)
+        picked: List[Path] = []
+        images: List[Path] = []
+        skipped: List[Dict[str, Any]] = []
+
+        for cur_dir, dir_names, file_names in os.walk(root):
+            # 原地裁剪噪音目录，避免无谓遍历
+            dir_names[:] = [
+                d for d in dir_names
+                if not d.startswith(".") and d.lower() not in self._IGNORE_DIRS
+            ]
+            base = Path(cur_dir)
+            for name in sorted(file_names):
+                if name.startswith(".") or name.startswith("~$"):
+                    continue          # 隐藏文件与 Office 临时文件
+                f = base / name
+                rel = f.relative_to(root).as_posix()
+                ext = f.suffix.lower()
+                if ext in self.SUPPORTED_IMAGE_EXTS:
+                    # 图片走视觉解读通道，不当作文本解析
+                    try:
+                        size = f.stat().st_size
+                    except OSError as e:
+                        skipped.append({"path": rel, "reason": f"无法读取: {e}"})
+                        continue
+                    if size == 0:
+                        skipped.append({"path": rel, "reason": "空图片文件"})
+                    elif size > self.MAX_IMAGE_BYTES:
+                        skipped.append({"path": rel, "reason": f"单张图片超过 {self.MAX_IMAGE_BYTES // 1024 // 1024}MB"})
+                    else:
+                        images.append(f)
+                    continue
+                if ext not in self.SUPPORTED:
+                    skipped.append({"path": rel, "reason": f"不支持的格式 {ext or '(无扩展名)'}"})
+                    continue
+                try:
+                    size = f.stat().st_size
+                except OSError as e:
+                    skipped.append({"path": rel, "reason": f"无法读取: {e}"})
+                    continue
+                if size == 0:
+                    skipped.append({"path": rel, "reason": "空文件"})
+                elif size > self.MAX_FILE_BYTES:
+                    skipped.append({"path": rel, "reason": f"单文件超过 {self.MAX_FILE_BYTES // 1024 // 1024}MB"})
+                else:
+                    picked.append(f)
+
+        picked.sort(key=lambda p: _natural_key(p.relative_to(root).as_posix()))
+        if len(picked) > self.MAX_DIR_FILES:
+            for extra in picked[self.MAX_DIR_FILES:]:
+                skipped.append({"path": extra.relative_to(root).as_posix(),
+                                "reason": f"超出目录文件数上限 {self.MAX_DIR_FILES}"})
+            picked = picked[: self.MAX_DIR_FILES]
+
+        images.sort(key=lambda p: _natural_key(p.relative_to(root).as_posix()))
+        if len(images) > self.MAX_DIR_IMAGES:
+            for extra in images[self.MAX_DIR_IMAGES:]:
+                skipped.append({"path": extra.relative_to(root).as_posix(),
+                                "reason": f"超出图片数量上限 {self.MAX_DIR_IMAGES}"})
+            images = images[: self.MAX_DIR_IMAGES]
+        return picked, images, skipped
+
+    async def parse_directory(self, dir_path: str) -> Dict[str, Any]:
+        """解析需求文件夹：逐文件解析并按来源路径分段合并，目录内图片另存为 image_paths。"""
+        root = Path(dir_path)
+        picked, images, skipped = self.collect_directory_files(dir_path)
+        if not picked and not images:
+            raise ValueError(
+                f"目录内没有可解析的需求文件或图片: {dir_path}，"
+                f"支持格式: {', '.join(sorted(self.SUPPORTED))}，"
+                f"图片: {', '.join(sorted(self.SUPPORTED_IMAGE_EXTS))}"
+            )
+
+        parts: List[str] = []
+        parsed_files: List[Dict[str, Any]] = []
+        used = 0
+        truncated = False
+        total = len(picked)
+
+        for idx, f in enumerate(picked, 1):
+            rel = f.relative_to(root).as_posix()
+            try:
+                single = await self.parse(str(f))
+                text = (single.get("content") or "").strip()
+            except Exception as e:
+                logger.warning(f"目录内文件解析失败 {rel}: {type(e).__name__}: {e}")
+                skipped.append({"path": rel, "reason": f"解析失败: {type(e).__name__}: {e}"})
+                continue
+            if not text:
+                skipped.append({"path": rel, "reason": "未提取到文本内容"})
+                continue
+
+            budget = self.MAX_DIR_CHARS - used
+            if len(text) > budget:
+                text = text[:budget] + "\n（该文件超出总量上限，内容已截断）"
+                truncated = True
+            # 来源标注用二级标题，便于模块识别与后续分段索引按文件定位
+            parts.append(f"\n## 文件 {idx}/{total}：{rel}\n\n{text}\n")
+            used += len(text)
+            parsed_files.append({
+                "path": rel,
+                "format": f.suffix.lower().lstrip("."),
+                "chars": len(text),
+                "paragraph_count": single.get("paragraph_count", 0),
+            })
+            if used >= self.MAX_DIR_CHARS:
+                truncated = True
+                for rest in picked[idx:]:
+                    skipped.append({"path": rest.relative_to(root).as_posix(),
+                                    "reason": "超出合并文本总量上限，未解析"})
+                break
+
+        if not parsed_files and not images:
+            raise ValueError(f"目录内所有文件都无法提取文本: {dir_path}")
+
+        merged = "".join(parts)
+        header = ""
+        if parsed_files:
+            header += (
+                f"本需求由 {len(parsed_files)} 个文档组成，各文档内容以下方「## 文件 n：路径」分段给出，"
+                f"同一功能可能只出现在其中一个文档中，请按文档边界识别功能模块。\n"
+            )
+        if truncated:
+            header += "注意：因内容体量过大，末尾部分文档被截断或未纳入。\n"
+        if images:
+            header += (
+                f"本需求另有 {len(images)} 张图片（原型图 / 界面截图 / 流程图），"
+                f"已由视觉模型逐张解读为文字，并入下方需求内容。\n"
+            )
+        if not parsed_files:
+            header += "（本目录内没有文本文档，需求内容以图片解读段落为准。）\n"
+        content = header + merged
+
+        logger.info(
+            f"需求文件夹解析完成: {dir_path} → {len(parsed_files)}/{total} 个文档, "
+            f"图片 {len(images)} 张, 合并 {len(content)} 字, 跳过 {len(skipped)} 个"
+        )
+        return {
+            "content": content,
+            "page_count": 0,
+            "paragraph_count": len([l for l in merged.splitlines() if l.strip()]),
+            "file_count": len(parsed_files),
+            "files": parsed_files,
+            "image_paths": [str(p) for p in images],
+            "skipped": skipped,
+            "structured": self._structure_content(merged),
+            "metadata": {
+                "format": "directory",
+                "root": str(root),
+                "files": len(parsed_files),
+                "images": len(images),
+                "skipped": len(skipped),
+                "truncated": truncated,
+            },
+        }
+
+    def load_image(self, file_path: str) -> Dict[str, Any]:
+        """把单张需求图片读为 base64 负载，供视觉模型解读。"""
+        f = Path(file_path)
+        ext = f.suffix.lower()
+        if ext not in self.SUPPORTED_IMAGE_EXTS:
+            raise ValueError(f"不支持的图片格式: {ext or '(无扩展名)'}")
+        size = f.stat().st_size
+        if size == 0:
+            raise ValueError("空图片文件")
+        if size > self.MAX_IMAGE_BYTES:
+            raise ValueError(f"单张图片超过 {self.MAX_IMAGE_BYTES // 1024 // 1024}MB")
+        return {
+            "name": f.name,
+            "path": str(f),
+            "media_type": self._IMAGE_MEDIA_TYPES.get(ext, "image/png"),
+            "data": base64.b64encode(f.read_bytes()).decode(),
+            "bytes": size,
+        }
+
+    def load_images(
+        self, image_paths: List[str]
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """批量读取需求图片，返回 (可解读负载, 跳过明细 [{path, reason}])。
+
+        必须在删除 uploads 临时批次之前调用，否则图片文件已不存在。
+        超出数量 / 单张大小 / 总量上限的图片不报错，只记入 skipped。
+        """
+        payloads: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        used = 0
+
+        for raw in image_paths or []:
+            f = Path(raw)
+            try:
+                item = self.load_image(str(f))
+            except Exception as e:
+                skipped.append({"path": f.name, "reason": str(e) or type(e).__name__})
+                continue
+            if len(payloads) >= self.MAX_DIR_IMAGES:
+                skipped.append({"path": item["name"],
+                                "reason": f"超出图片数量上限 {self.MAX_DIR_IMAGES}"})
+                continue
+            if used + item["bytes"] > self.MAX_IMAGES_TOTAL_BYTES:
+                skipped.append({"path": item["name"],
+                                "reason": f"图片总量超过 {self.MAX_IMAGES_TOTAL_BYTES // 1024 // 1024}MB，未解读"})
+                continue
+            used += item["bytes"]
+            payloads.append(item)
+        return payloads, skipped
+
     async def parse(self, file_path: str) -> Dict[str, Any]:
-        ext = Path(file_path).suffix.lower()
+        target = Path(file_path)
+        if target.is_dir():
+            # 文件夹来源：递归合并目录内所有可解析文档（图片走 load_images 通道）
+            return await self.parse_directory(file_path)
+        ext = target.suffix.lower()
         parsers = {
             ".pdf":  self._parse_pdf,
             ".docx": self._parse_docx,
@@ -108,6 +439,9 @@ class DocumentParser:
             ".htm":  self._parse_html,
             ".pptx": self._parse_pptx,
             ".json": self._parse_json,
+            ".js":   self._parse_script,
+            ".mjs":  self._parse_script,
+            ".cjs":  self._parse_script,
         }
         fn = parsers.get(ext)
         if fn is None:
@@ -472,6 +806,56 @@ class DocumentParser:
             "paragraph_count": len(lines),
             "structured": self._structure_content(content),
             "metadata": {"format": "json"},
+        }
+
+    # ── 脚本（.js/.mjs/.cjs，需求正文写在字符串里） ────────────────────
+    def _extract_script_text(self, source: str) -> str:
+        """从 JS 源码里抽取人类可读文本：取字符串字面量 → 去 HTML 标签 →
+        还实体 → 只保留含中文或较长英文句子的片段，丢弃标识符/选择器/路径等代码噪声。"""
+        seen = set()
+        kept: List[str] = []
+        for raw in _scan_js_strings(source):
+            t = re.sub(r"<[^>]+>", " ", raw)      # 去 HTML 标签
+            t = _htmllib.unescape(t)               # &lt; &amp; &#39; 等
+            t = re.sub(r"\s+", " ", t).strip()
+            if len(t) < 6:
+                continue
+            cjk = len(_CJK_RE.findall(t))
+            words = len(t.split())
+            # 含足够中文，或是可读的英文句子（多词）才保留
+            if cjk < 4 and words < 5:
+                continue
+            # 无中文且像代码 / CSS / 选择器 / 路径，丢弃（避免把实现细节灌进需求）
+            if cjk < 4 and (
+                re.search(r"[{};]|=>|\bfunction\b|\bvar\b|\breturn\b", t)
+                or t.startswith((".", "#", "/", "@", "http"))
+            ):
+                continue
+            if t in seen:
+                continue
+            seen.add(t)
+            kept.append(t)
+        return "\n".join(kept)
+
+    async def _parse_script(self, file_path: str) -> Dict[str, Any]:
+        raw = Path(file_path).read_bytes()
+        enc = _detect_encoding(raw)
+        source = raw.decode(enc, errors="replace")
+        # 只纳入抽取到的人类可读文本；抽不到就返回空，由目录解析记为“未提取到文本”跳过，
+        # 绝不回退到原始代码，避免把纯实现类脚本（如引擎代码）灌进需求上下文。
+        content = self._extract_script_text(source)
+        lines = [l for l in content.splitlines() if l.strip()]
+        logger.info(f"脚本文件文本抽取完成: {len(lines)} 行, 编码 {enc}")
+        return {
+            "content": content,
+            "page_count": 0,
+            "paragraph_count": len(lines),
+            "structured": self._structure_content(content),
+            "metadata": {
+                "format": Path(file_path).suffix.lower().lstrip("."),
+                "encoding": enc,
+                "lines": len(lines),
+            },
         }
 
     # ── 通用结构化提取 ────────────────────────────────────────────────

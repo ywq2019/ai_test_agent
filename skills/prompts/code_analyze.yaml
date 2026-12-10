@@ -23,6 +23,13 @@ generate_from_code:
     - P1：业务异常场景（从代码逻辑推断）
     - P2：边界值（最大值/最小值/空值）
 
+    断言要求（每条用例都必须满足）：
+    - 第一条断言必须是 status_code
+    - 若接口返回统一响应体（含 code / errCode / result_code / success 等业务码字段），
+      必须再加一条 json_path 断言校验该业务码：正常流程断言成功码（如 0），
+      异常流程断言代码里返回的失败码——HTTP 200 不代表业务成功
+    - 不要对 reqId / traceId / timestamp / token 等每次请求都变化的字段做 equals 断言
+
     ```code
     {code}
     ```

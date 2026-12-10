@@ -1,0 +1,15 @@
+# api-test-skill 元数据
+# applies_to=api_case_generation 使其方法论通过 case_skill_bridge 注入「接口自动化 → AI 生成用例」
+name: api-test-skill
+version: "1.0.0"
+category: "api-testing"
+description: "接口测试方法论：场景矩阵（CRUD/鉴权/参数校验/分页过滤排序）与响应字段级校验"
+
+# 原始技能出处（只读参考，方法论已蒸馏到 methodology.md）
+source: "D:\\TestAi_CN\\.trae\\skills\\api-test-skill"
+
+# 生成桥接配置（被 skills/case_skill_bridge.py 读取）
+applies_to: api_case_generation
+stage: api_scene_planning   # 作用于「单接口 → 测试场景清单」阶段
+order: 10                   # 场景规划阶段内拼接顺序
+enabled: true

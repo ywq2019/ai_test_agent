@@ -1,0 +1,12 @@
+# brainstorming 元数据
+# applies_to=ai_case_generation 使其方法论通过 case_skill_bridge 注入 AI 用例生成
+name: brainstorming
+version: "1.0.0"
+category: "test-generation"
+description: "原型/需求→用例拆解：结构化澄清范围并给出多种模块拆分方案与推荐"
+
+# ── 生成桥接配置（被 skills/case_skill_bridge.py 读取）──────────────────
+applies_to: ai_case_generation
+stage: module_extraction    # 作用于「需求 → 功能模块拆分」阶段
+order: 20                   # 位于 axure2testcase(10) 之后：先收敛范围，再对比拆分方案
+enabled: true

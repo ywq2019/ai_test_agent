@@ -38,6 +38,8 @@ def _rule_dict(r: MockRule) -> dict:
         "match_params": r.match_params or {},   # 请求参数匹配条件
         "delay_ms": r.delay_ms or 0,
         "enabled": r.enabled, "description": r.description or "",
+        "source": r.source or "manual",       # manual / ai / from_case
+        "ai_prompt": r.ai_prompt or "",        # AI 生成时的输入文本
         "workspace_id": r.workspace_id,
         "created_at": r.created_at.isoformat() if r.created_at else "",
     }
@@ -79,6 +81,8 @@ async def create_mock_rule(
         delay_ms=data.get("delay_ms", 0),
         enabled=data.get("enabled", True),
         description=data.get("description", ""),
+        source=data.get("source", "manual"),
+        ai_prompt=data.get("ai_prompt"),
         workspace_id=data.get("workspace_id"),
         created_by=current_user.username,
     )
@@ -99,7 +103,8 @@ async def update_mock_rule(
     if not rule:
         raise HTTPException(status_code=404, detail="规则不存在")
     for field in ("name", "method", "path", "status_code", "response_headers",
-                  "response_body", "match_params", "delay_ms", "enabled", "description"):
+                  "response_body", "match_params", "delay_ms", "enabled", "description",
+                  "source", "ai_prompt"):
         if field in data:
             val = data[field]
             if field == "method" and val:
@@ -124,6 +129,110 @@ async def delete_mock_rule(
     return {"message": "规则已删除"}
 
 
+@router.post("/mock/render-preview")
+async def render_mock_preview(
+    data: dict,
+    current_user: User = Depends(get_current_user),
+):
+    """试渲染：把含 Mock.js 子集语法的响应体渲染一次，供前端预览动态效果。不落库。"""
+    from tools.mock_template import render_mock, supports_dynamic
+    template = data.get("response_body") or ""
+    query_params = data.get("query") or {}
+    path_params = data.get("path_params") or {}
+    raw_seed = data.get("seed")
+    try:
+        seed = int(raw_seed) if raw_seed is not None and str(raw_seed).strip() != "" else None
+    except (TypeError, ValueError):
+        seed = None
+    body = render_mock(template, context={**query_params, **path_params}, seed=seed)
+    body = _render_template(body, path_params, query_params)
+    return {"rendered": body, "dynamic": supports_dynamic(template)}
+
+
+@router.post("/mock/rules/batch")
+async def batch_create_mock_rules(
+    data: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """批量创建 Mock 规则（AI 生成预览确认后落库）。复用单条创建逻辑。
+
+    body: {"rules": [ {...}, ... ]}  每条字段同 create_mock_rule。
+    返回 {"created": [规则...], "failed": [{index, error}...]}
+    """
+    rules_in = data.get("rules")
+    if not isinstance(rules_in, list) or not rules_in:
+        raise HTTPException(status_code=400, detail="rules 必须是非空数组")
+    created, failed = [], []
+    for idx, item in enumerate(rules_in):
+        if not isinstance(item, dict):
+            failed.append({"index": idx, "error": "规则必须是对象"})
+            continue
+        try:
+            rule = MockRule(
+                project_id=item.get("project_id"),
+                name=item.get("name", "未命名规则"),
+                method=(item.get("method") or "GET").upper(),
+                path=item.get("path", "/"),
+                status_code=item.get("status_code", 200),
+                response_headers=item.get("response_headers"),
+                response_body=item.get("response_body", "{}"),
+                match_params=item.get("match_params"),
+                delay_ms=item.get("delay_ms", 0),
+                enabled=item.get("enabled", True),
+                description=item.get("description", ""),
+                source=item.get("source", "ai"),
+                ai_prompt=item.get("ai_prompt"),
+                workspace_id=item.get("workspace_id"),
+                created_by=current_user.username,
+            )
+            db.add(rule)
+            await db.flush()
+            await db.refresh(rule)
+            created.append(_rule_dict(rule))
+        except Exception as e:
+            logger.warning(f"[mock] 批量创建第 {idx} 条失败: {type(e).__name__}: {e}")
+            failed.append({"index": idx, "error": f"{type(e).__name__}: {e}"})
+    await db.commit()
+    return {"created": created, "failed": failed}
+
+
+@router.post("/mock/ai-generate")
+async def ai_generate_mock(
+    data: dict,
+    current_user: User = Depends(get_current_user),
+):
+    """AI 生成 Mock 规则预览（同步返回，不落库，前端编辑确认后再调 /mock/rules/batch）。
+
+    body: {text, kind(description|swagger|curl|case), base_url?, project_id?, workspace_id?, case_context?}
+    """
+    from skills.mock_generator import MockAiGenerator
+    text = data.get("text") or ""
+    kind = (data.get("kind") or "description").strip().lower()
+    if kind not in ("description", "swagger", "curl", "case"):
+        kind = "description"
+    base_url = data.get("base_url") or ""
+    project_id = data.get("project_id")
+    workspace_id = data.get("workspace_id")
+    case_context = data.get("case_context")
+    try:
+        rules = await MockAiGenerator().generate(
+            text=text, kind=kind, base_url=base_url, case_context=case_context,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"[mock] AI 生成失败: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=502, detail=f"AI 生成失败：{type(e).__name__}: {e}")
+    # 为前端补上项目/工作空间绑定（生成器不关心归属，落库时才需要）
+    for r in rules:
+        if project_id is not None:
+            r["project_id"] = project_id
+        if workspace_id is not None:
+            r["workspace_id"] = workspace_id
+    return {"rules": rules}
+
+
 # ── Mock 匹配器（动态路由） ────────────────────────────────────────────────────
 
 def _path_to_regex(path: str) -> re.Pattern:
@@ -141,6 +250,17 @@ def _render_template(template: str, path_params: dict, query_params: dict) -> st
         key = m.group(1).strip()
         return str(all_params.get(key, m.group(0)))
     return re.sub(r'\{\{(\w+)\}\}', replace, template)
+
+
+def _extract_seed(query_params: dict):
+    """从查询参数 __mockseed 取确定性种子（便于可复现测试），非法/缺省返回 None。"""
+    raw = (query_params or {}).get("__mockseed")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 mock_catch_router = APIRouter()
@@ -215,9 +335,12 @@ async def mock_handler(request: Request, path: str, db: AsyncSession = Depends(g
     if matched.delay_ms and matched.delay_ms > 0:
         await asyncio.sleep(matched.delay_ms / 1000.0)
 
-    # 渲染响应体
+    # 渲染响应体：先展开 Mock.js 子集动态数据，再做 {{var}} 模板替换
+    from tools.mock_template import render_mock
     query_params = dict(request.query_params)
-    body = _render_template(matched.response_body or "", path_params, query_params)
+    seed = _extract_seed(query_params)
+    body = render_mock(matched.response_body or "", context={**query_params, **path_params}, seed=seed)
+    body = _render_template(body, path_params, query_params)
 
     # 响应头
     headers = dict(matched.response_headers or {})

@@ -1,0 +1,12 @@
+# test-case-pro-max 元数据
+# applies_to=ai_case_generation 使其方法论通过 case_skill_bridge 注入 AI 用例生成
+name: test-case-pro-max
+version: "2.0.0"
+category: "test-generation"
+description: "需求转用例主方法论：等价类/边界值/决策表/状态转换/优先级矩阵"
+
+# ── 生成桥接配置（被 skills/case_skill_bridge.py 读取）──────────────────
+applies_to: ai_case_generation
+stage: case_generation      # 作用于「单模块 → 用例设计」阶段
+order: 10                   # case_generation 阶段内的拼接顺序
+enabled: true

@@ -49,6 +49,7 @@
     <div v-else-if="step === 2" style="padding:40px 0;text-align:center">
       <el-icon class="is-loading" style="font-size:40px;color:#409eff"><Loading /></el-icon>
       <div style="margin-top:16px;font-size:15px;color:#409eff;font-weight:600">{{ stage }}</div>
+      <div style="margin-top:4px;font-size:12px;color:#909399;font-variant-numeric:tabular-nums">已耗时 {{ elapsedText }}</div>
       <el-progress
         :percentage="progress"
         :stroke-width="8"
@@ -56,7 +57,11 @@
         status="striped" striped striped-flow :duration="6"
         style="margin:16px 40px 0"
       />
-      <div style="font-size:12px;color:#909399;margin-top:8px">AI 正在对比需求与代码实现，约需 30-60 秒...</div>
+      <div style="font-size:12px;color:#909399;margin-top:8px;line-height:1.7">
+        <div>对比需求与代码是一轮 AI 调用，发现差异后还会再跑一轮生成专项用例，通常 30~90 秒，内容多时接近 3 分钟</div>
+        <div>本次请求上限 3 分钟，超时会直接报「分析失败」，可缩短粘贴内容重试（需求与代码各取前 4000 字参与分析）</div>
+        <div>关闭弹窗不会中断本次分析，稍后重新打开即可看到结果</div>
+      </div>
     </div>
 
     <!-- Step 3：分析结果 -->
@@ -202,7 +207,21 @@ const progress    = ref(0)
 const stage       = ref('AI 正在分析...')
 const report      = ref(null)
 
+// 真实耗时计时：上面的进度条是每 2s 随机推进的假动画，只能靠已耗时给出可信反馈
+const elapsedText = ref('00:00')
+let _tickTimer = null
+let _fakeProgressTimer = null
+const _clearAnalyzeTimers = () => {
+  if (_tickTimer) { clearInterval(_tickTimer); _tickTimer = null }
+  if (_fakeProgressTimer) { clearInterval(_fakeProgressTimer); _fakeProgressTimer = null }
+}
+const _fmtElapsed = (ms) => {
+  const s = Math.floor(ms / 1000)
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+}
+
 const handleClose = () => {
+  _clearAnalyzeTimers()
   step.value     = 1
   report.value   = null
   progress.value = 0
@@ -214,7 +233,14 @@ const startAnalyze = async () => {
   progress.value = 10
   stage.value    = 'AI 正在解析需求文档...'
 
-  const progressTimer = setInterval(() => {
+  _clearAnalyzeTimers()
+  const startAt = Date.now()
+  elapsedText.value = '00:00'
+  _tickTimer = setInterval(() => {
+    elapsedText.value = _fmtElapsed(Date.now() - startAt)
+  }, 1000)
+
+  _fakeProgressTimer = setInterval(() => {
     if (progress.value < 85) {
       progress.value += Math.floor(Math.random() * 8) + 3
       const stages = [
@@ -243,7 +269,7 @@ const startAnalyze = async () => {
     step.value = 1
     ElMessage.error('分析失败：' + (e?.response?.data?.detail || e?.message || '未知错误'))
   } finally {
-    clearInterval(progressTimer)
+    _clearAnalyzeTimers()
   }
 }
 </script>

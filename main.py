@@ -1,6 +1,6 @@
 """
-自动化UI测试Agent - FastAPI应用入口
-基于 LangChain + LangGraph 架构
+AI 测试工具平台 - FastAPI 应用入口
+基于 LangChain 技能体系 + 多模块 REST/WebSocket 服务
 """
 import asyncio
 import sys
@@ -38,12 +38,12 @@ from api.websocket_manager import ws_manager
 from tools.database import init_database
 from tools.config import settings
 from skills.langchain_tools import tool_registry
-from agent.langgraph_agent import init_langgraph_agent
 
 
 async def _log_cleanup_loop():
-    """每天凌晨 00:05 执行日志清理 + 孤儿文件扫描，服务启动时也立即执行一次。"""
+    """每天凌晨 00:05 执行日志清理 + 孤儿文件扫描 + 磁盘清理，服务启动时也立即执行一次。"""
     from tools.logger import clean_logs
+    from tools.disk_cleanup import run_disk_cleanup
     # 启动时先清理一次
     try:
         clean_logs()
@@ -53,6 +53,11 @@ async def _log_cleanup_loop():
         await _clean_orphan_case_files()
     except Exception as e:
         logger.warning(f"启动时孤儿文件清理失败: {e}")
+    try:
+        # 纯文件 IO，放线程池执行避免阻塞事件循环
+        await asyncio.to_thread(run_disk_cleanup)
+    except Exception as e:
+        logger.warning(f"启动时磁盘清理失败: {e}")
 
     while True:
         # 等到下一个 00:05
@@ -71,6 +76,10 @@ async def _log_cleanup_loop():
             await _clean_orphan_case_files()
         except Exception as e:
             logger.warning(f"定时孤儿文件清理失败: {e}")
+        try:
+            await asyncio.to_thread(run_disk_cleanup)
+        except Exception as e:
+            logger.warning(f"定时磁盘清理失败: {e}")
 
 
 async def _clean_orphan_case_files():
@@ -107,7 +116,7 @@ async def _clean_orphan_case_files():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Starting Automated UI Testing Agent...")
+    logger.info("Starting AI 测试工具平台...")
 
     # ── 生产安全检查 ──────────────────────────────────────────────────────
     # 列出所有已知的默认/占位值，任意一个匹配都触发警告
@@ -160,15 +169,6 @@ async def lifespan(app: FastAPI):
     tool_registry.register_all()
     logger.info("LangChain tools registered")
 
-    # 初始化 LangGraph Agent（如果配置了大模型）
-    if settings.AI_API_KEY and settings.AI_API_URL:
-        init_langgraph_agent(
-            api_key=settings.AI_API_KEY,
-            base_url=settings.AI_API_URL,
-            model_name=settings.AI_MODEL
-        )
-        logger.info("LangGraph Agent initialized")
-
     # 初始化 ARQ 任务队列（可选，Redis 不可用时自动降级）
     from worker.arq_worker import init_arq_pool
     arq_enabled = await init_arq_pool()
@@ -185,7 +185,9 @@ async def lifespan(app: FastAPI):
     await load_global_vars()
     logger.info("全局变量池已加载")
 
-    # ── 重启恢复：将上次服务中断时卡在 generating 的记录重置为 failed ──────
+    # ── 重启恢复：将上次服务中断时卡在 generating / cancelling 的记录收尾 ──────
+    # generating → failed（任务没了，让用户重新生成）；
+    # cancelling → cancelled（用户本来就叫停了，翻成 failed 会让人以为“取消失败”）。
     from sqlalchemy import update as sql_update
     from tools.database import async_session_maker, AICaseFile
     async with async_session_maker() as db:
@@ -196,6 +198,13 @@ async def lifespan(app: FastAPI):
             .returning(AICaseFile.id)
         )
         stuck_ids = [row[0] for row in result.fetchall()]
+        cancel_result = await db.execute(
+            sql_update(AICaseFile)
+            .where(AICaseFile.gen_status == "cancelling")
+            .values(gen_status="cancelled")
+            .returning(AICaseFile.id)
+        )
+        cancelled_ids = [row[0] for row in cancel_result.fetchall()]
         await db.commit()
     if stuck_ids:
         logger.warning(f"重启恢复：{len(stuck_ids)} 条卡住的生成任务已重置为 failed，ids={stuck_ids}")
@@ -205,6 +214,14 @@ async def lifespan(app: FastAPI):
                 {"type": "ai_gen_progress", "percent": 0,
                  "stage": "服务重启，生成任务已中断，请重新生成", "error": True,
                  "record_id": rid},
+                client_id="ai_gen",
+            )
+    if cancelled_ids:
+        logger.warning(f"重启恢复：{len(cancelled_ids)} 条取消中的生成任务已置为 cancelled，ids={cancelled_ids}")
+        for rid in cancelled_ids:
+            await ws_manager.broadcast(
+                {"type": "ai_gen_cancelled", "record_id": rid, "case_count": 0,
+                 "note": "服务重启，取消中的任务已停止"},
                 client_id="ai_gen",
             )
 
@@ -254,10 +271,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="AI 测试工具平台",
     description=(
-        "基于 AI 大模型 + LangGraph + Playwright 的智能化零代码全场景自动化测试平台。\n\n"
+        "基于 AI 大模型的智能化自动化测试平台。\n\n"
         "**核心能力：**\n"
         "- **AI 用例生成**：上传需求文档，分段调用大模型按功能模块并行生成测试用例，支持导出 Markdown / XMind\n"
-        "- **WebUI 自动化**：解析页面元素，AI 生成可直接被 Playwright 执行的 UI 自动化测试用例\n"
         "- **接口自动化**：支持 AI 生成接口用例、断言、变量提取、前置依赖、压力测试与全局变量池\n"
         "- **测试计划**：跨项目接口用例编排，共享变量上下文，实现端到端链路测试\n"
         "- **多模型支持**：兼容 Claude / DeepSeek / GPT / Gemini / Ollama 等任意 OpenAI 兼容接口\n"
@@ -367,6 +383,7 @@ app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 _AUTH_WHITELIST = (
     "/api/v1/auth/login",
     "/api/v1/health",
+    "/api/v1/shared/",   # 只读分享报告：路由内用 HMAC 签名令牌鉴权（IM 卡片里的链接无登录态）
     "/ws",
     "/assets",
     "/screenshots",
@@ -415,8 +432,24 @@ async def auth_middleware(request: Request, call_next):
 
 # 挂载前端构建产物（模块级，目录固定存在）
 _dist_dir = os.path.join(os.path.dirname(__file__), "ui", "dist")
+
+
+class HashedStaticFiles(StaticFiles):
+    """内容哈希命名的构建产物（/assets/xxx.<hash>.js|css）长期缓存。
+
+    文件名带内容哈希，内容一变哈希就变、URL 随之变化，旧 URL 不会被复用，
+    因此可安全地让浏览器缓存一年且跳过条件请求（不再产生 304 往返）。
+    """
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers.setdefault(
+            "Cache-Control", "public, max-age=31536000, immutable"
+        )
+        return response
+
+
 if os.path.exists(_dist_dir):
-    app.mount("/assets", StaticFiles(directory=os.path.join(_dist_dir, "assets")), name="assets")
+    app.mount("/assets", HashedStaticFiles(directory=os.path.join(_dist_dir, "assets")), name="assets")
 
 # 挂载截图目录（执行报告中的截图查看），优先读 config 中的 SCREENSHOT_DIR
 _screenshots_dir = os.path.abspath(settings.SCREENSHOT_DIR)
@@ -437,12 +470,23 @@ app.include_router(mock_catch_router)
 app.websocket("/ws")(websocket_endpoint)
 
 
+# 前端构建产物（index.html）禁用缓存：
+# assets 走内容哈希文件名，可长期缓存；但 index.html 每次 build 引用的哈希会变，
+# 一旦浏览器缓存了旧 index.html，重新部署后它会去请求已被删除的旧哈希资源而 404。
+# 因此对入口 HTML 强制 no-cache，保证每次拿到的都是引用当前哈希的版本。
+_INDEX_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
 @app.get("/")
 async def root():
     """返回前端页面"""
     index_file = os.path.join(_dist_dir, "index.html")
     if os.path.exists(index_file):
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers=_INDEX_HEADERS)
     return {"message": "AI 测试工具平台 API", "version": settings.APP_VERSION}
 
 
@@ -455,7 +499,7 @@ async def catch_all(full_path: str):
         raise HTTPException(status_code=404)
     index_file = os.path.join(_dist_dir, "index.html")
     if os.path.exists(index_file):
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers=_INDEX_HEADERS)
     from fastapi import HTTPException
     raise HTTPException(status_code=404)
 

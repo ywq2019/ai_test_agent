@@ -30,6 +30,74 @@ def _detect_format(base_url: str, model: str) -> str:
     return "openai"
 
 
+def _build_user_content(
+    fmt: str,
+    user_prompt: str,
+    images: Optional[list] = None,
+):
+    """
+    组装 user 消息内容。
+
+    无图片时返回原始字符串（不改变现有请求结构）；有图片时按各自格式拼多模态 content 数组，
+    图片以 base64 data 形式内嵌（images 元素：{"media_type", "data"}）。
+    """
+    if not images:
+        return user_prompt
+
+    if fmt == "anthropic":
+        blocks = [{"type": "text", "text": user_prompt}]
+        for im in images:
+            blocks.append({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": im.get("media_type") or "image/png",
+                    "data": im.get("data", ""),
+                },
+            })
+        return blocks
+
+    # openai / claude_proxy：统一用 image_url + data URI
+    blocks = [{"type": "text", "text": user_prompt}]
+    for im in images:
+        media_type = im.get("media_type") or "image/png"
+        blocks.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{media_type};base64,{im.get('data', '')}"},
+        })
+    return blocks
+
+
+# 各模型单次输出 token 的厂商硬上限（前缀匹配，未收录的模型不限制）。
+# 超上限请求会被直接拒：dashscope 返回 400「Range of max_tokens should be [1, 8192]」，
+# 调用方传得再大也拿不到更多输出，反而整条生成链失败，故在此中枢统一 clamp。
+# 只收录实测/文档确认会硬拒的模型（2026-11-11 用本仓 key 实测）：
+#   qwen-max 16000→400、8192→200；qwen-plus / qwen-flash / qwen-long 16000→200（容忍，不收录）；
+#   qwen-turbo 限流 429 测不了，按文档保守收录；qwen-vl 系列解读失败有降级兜底，不收录。
+_MODEL_MAX_OUTPUT = {
+    "qwen-max": 8192,
+    "qwen-turbo": 8192,
+    "deepseek-chat": 8192,
+}
+
+# 可重试的 HTTP 状态码：5xx 网关/服务端错误 + 429 限流。
+# 429 必须重试：分段并发提取撞限流时若直接放弃，该批次会被调用方静默吞掉
+# （模块识别少一批、需求拆解少一段），需求分析就不完整了。
+_RETRYABLE_STATUS = {429, 502, 503, 504}
+
+
+def _cap_max_tokens(model: str, max_tokens: int) -> int:
+    """把 max_tokens 压到模型厂商硬上限内；未收录模型原样返回。"""
+    name = (model or "").strip().lower()
+    for prefix, cap in _MODEL_MAX_OUTPUT.items():
+        if name.startswith(prefix) and max_tokens > cap:
+            logger.warning(
+                f"[llm_client] max_tokens={max_tokens} 超过模型 {model} 上限 {cap}，已自动下调"
+            )
+            return cap
+    return max_tokens
+
+
 def _build_request(
     fmt: str,
     base_url: str,
@@ -40,15 +108,19 @@ def _build_request(
     max_tokens: int = 8192,
     temperature: Optional[float] = None,
     response_format: Optional[Dict[str, Any]] = None,
+    images: Optional[list] = None,
 ) -> tuple[str, dict, dict]:
     """
     返回 (url, headers, payload)。
     """
+    max_tokens = _cap_max_tokens(model, max_tokens)
     extra = {}
     if temperature is not None:
         extra["temperature"] = temperature
     if response_format is not None:
         extra["response_format"] = response_format
+
+    user_content = _build_user_content(fmt, user_prompt, images)
 
     if fmt == "anthropic":
         url = f"{base_url}/v1/messages"
@@ -61,7 +133,7 @@ def _build_request(
             "model": model,
             "max_tokens": max_tokens,
             "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
+            "messages": [{"role": "user", "content": user_content}],
             **extra,
         }
 
@@ -76,7 +148,7 @@ def _build_request(
             "model": model,
             "max_tokens": max_tokens,
             "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
+            "messages": [{"role": "user", "content": user_content}],
             **extra,
         }
 
@@ -92,7 +164,7 @@ def _build_request(
             "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_prompt},
+                {"role": "user",   "content": user_content},
             ],
             **extra,
         }
@@ -189,6 +261,8 @@ async def call_llm(
     retries: int = 3,
     semaphore: Optional[asyncio.Semaphore] = None,
     sem_timeout: float = 60.0,
+    images: Optional[list] = None,
+    model_override: Optional[str] = None,
 ) -> str:
     """
     统一 LLM 调用入口。
@@ -205,6 +279,8 @@ async def call_llm(
         retries        可重试错误的最大重试次数
         semaphore      外部传入的并发信号量（None 则不限并发）
         sem_timeout    等待信号量的超时时间（秒）
+        images         图片列表，元素为 {"media_type", "data"(base64)}；传入时请求为多模态
+        model_override 指定本次调用的模型（如视觉模型），留空则用 AI_MODEL
 
     返回：
         模型输出的纯文本字符串
@@ -218,7 +294,7 @@ async def call_llm(
 
     api_key  = settings.AI_API_KEY
     base_url = (settings.AI_API_URL or "").rstrip("/")
-    model    = settings.AI_MODEL or "deepseek-v4-flash"
+    model    = (model_override or "").strip() or settings.AI_MODEL or "deepseek-v4-flash"
 
     if not api_key or not base_url:
         raise RuntimeError("未配置 AI_API_KEY 或 AI_API_URL，请在大模型配置页填写后重试")
@@ -230,9 +306,13 @@ async def call_llm(
         max_tokens=max_tokens,
         temperature=temperature,
         response_format=response_format,
+        images=images,
     )
 
-    logger.info(f"[llm_client] fmt={fmt} url={url} model={model}")
+    logger.info(
+        f"[llm_client] fmt={fmt} url={url} model={model}"
+        + (f" images={len(images)}" if images else "")
+    )
 
     # 可选并发保护
     if semaphore is not None:
@@ -243,7 +323,6 @@ async def call_llm(
                 f"AI 服务繁忙，等待超过 {sem_timeout}s，请稍后重试"
             )
 
-    _RETRYABLE = {502, 503, 504}
     last_exc: Exception = RuntimeError("未知错误")
 
     try:
@@ -251,7 +330,7 @@ async def call_llm(
             try:
                 async with httpx.AsyncClient(verify=False, timeout=timeout_secs) as client:
                     resp = await client.post(url, json=payload, headers=headers)
-                    if resp.status_code in _RETRYABLE:
+                    if resp.status_code in _RETRYABLE_STATUS:
                         raise httpx.HTTPStatusError(
                             f"Server error '{resp.status_code}' (retryable)",
                             request=resp.request, response=resp,
@@ -269,7 +348,7 @@ async def call_llm(
                 last_exc = e
                 is_retryable = isinstance(e, httpx.TimeoutException) or (
                     isinstance(e, httpx.HTTPStatusError)
-                    and e.response.status_code in _RETRYABLE
+                    and e.response.status_code in _RETRYABLE_STATUS
                 )
                 if is_retryable and attempt < retries:
                     wait = attempt * 5

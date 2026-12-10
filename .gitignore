@@ -28,7 +28,7 @@ logs/
 reports/
 screenshots/
 ai_cases/
-uploads/documents/
+uploads/
 
 # Windows 保留名
 nul
@@ -36,6 +36,7 @@ nul
 # IDE
 .vscode/
 .idea/
+.claude/
 
 # 其他
 *.log

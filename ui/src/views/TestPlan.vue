@@ -57,7 +57,7 @@
             <el-button type="danger" :icon="Delete" @click="deletePlan">删除</el-button>
             <span class="toolbar-sep"></span>
             <el-button :icon="Plus" @click="openAddStepDialog">添加步骤</el-button>
-            <el-button :icon="Refresh" @click="loadPlanDetail(activePlanId)">刷新</el-button>
+            <el-button :icon="Refresh" @click="refreshPlan">刷新</el-button>
           </div>
 
           <!-- ── 执行监控面板（执行中 / 刚完成时显示） ── -->
@@ -75,6 +75,10 @@
               <div class="exec-meta">
                 <span class="exec-meta-steps">
                   {{ execDoneCount }}&nbsp;/&nbsp;{{ execTotalCount }}&nbsp;步
+                </span>
+                <!-- 绑了数据集时 ✓/✗ 按数据行计数，不标出总行数会被误读成“步数对不上” -->
+                <span v-if="execRunTotal > execTotalCount" class="exec-meta-steps" style="color:#909399">
+                  （共 {{ execRunTotal }} 行数据）
                 </span>
                 <el-tag type="success" size="small" effect="dark">✓ {{ executionProgress.passed }}</el-tag>
                 <el-tag type="danger"  size="small" effect="dark">✗ {{ executionProgress.failed }}</el-tag>
@@ -114,6 +118,12 @@
 
                 <!-- 用例名 -->
                 <span class="sli-name" :title="log.case_name">{{ log.case_name }}</span>
+
+                <!-- 数据行进度 -->
+                <span v-if="log.rowTotal > 1" style="font-size:11px;color:#909399;flex-shrink:0">
+                  {{ log.rowDone || 0 }}/{{ log.rowTotal }} 行
+                  <template v-if="log.failedRows">· {{ log.failedRows }} 行失败</template>
+                </span>
 
                 <!-- 方法 + 状态码 -->
                 <span v-if="log.method" class="sli-method">
@@ -164,13 +174,36 @@
                 <el-switch v-model="row.enabled" size="small" @change="toggleStep(row)" />
               </template>
             </el-table-column>
-            <el-table-column v-if="lastReport" label="上次结果" width="100" align="center">
-              <template #default="{ $index }">
-                <el-tag
-                  v-if="lastReport.details[$index]"
-                  :type="lastReport.details[$index].status === 'passed' ? 'success' : 'danger'"
-                  size="small"
-                >{{ lastReport.details[$index].status === 'passed' ? '通过' : '失败' }}</el-tag>
+            <!-- 绑了数据集的步骤执行时按行重复跑，不绑则回退到用例默认数据集 -->
+            <el-table-column label="数据集" width="190">
+              <template #default="{ row }">
+                <el-select v-model="row.dataset_id" size="small" clearable filterable
+                  placeholder="继承用例默认" style="width:100%" @change="toggleStep(row)">
+                  <el-option v-if="row.dataset_id && !datasetKnown(row.dataset_id)"
+                    :label="`#${row.dataset_id}（已删除）`" :value="row.dataset_id" />
+                  <el-option v-for="d in datasets" :key="d.id"
+                    :label="`${d.name} · ${d.row_count} 行`" :value="d.id" />
+                </el-select>
+                <div v-if="row.dataset_id && !row.dataset_name" style="font-size:11px;color:#e6a23c;line-height:1.4">
+                  绑的数据集已被删掉，执行时这一步拿不到数据
+                </div>
+                <div v-else-if="!row.dataset_id && row.case_dataset_name"
+                  style="font-size:11px;color:#909399;line-height:1.4">
+                  用用例默认：{{ row.case_dataset_name }}（{{ row.case_dataset_rows }} 行）
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column v-if="lastReport" label="上次结果" width="112" align="center">
+              <template #default="{ row }">
+                <template v-if="lastResultOf(row)">
+                  <el-tag :type="lastResultOf(row).failed ? 'danger' : 'success'" size="small">
+                    {{ lastResultOf(row).failed ? '失败' : '通过' }}
+                  </el-tag>
+                  <!-- 绑了数据集时一步会有多条明细，光看颜色分不清是“5 行全过”还是“只跑了 1 行” -->
+                  <span v-if="lastResultOf(row).total > 1" style="font-size:11px;color:#909399;margin-left:4px">
+                    {{ lastResultOf(row).passed }}/{{ lastResultOf(row).total }} 行
+                  </span>
+                </template>
               </template>
             </el-table-column>
             <el-table-column label="操作" width="80" align="center">
@@ -263,6 +296,78 @@
               </div>
             </div>
 
+            <!-- IM 群机器人通知 -->
+            <el-divider />
+            <div style="margin-bottom: 28px">
+              <div class="notify-head">
+                <div style="font-size: 14px; font-weight: 600; color: #303133">
+                  📣 群机器人通知
+                </div>
+                <el-switch v-model="notifyForm.notify_enabled" :loading="notifySaving"
+                           @change="saveNotifyConfig" />
+              </div>
+              <div style="font-size: 13px; color: #606266; margin-bottom: 14px; line-height: 1.6">
+                执行结果推送到飞书 / 钉钉 / 企业微信群。本计划留空时沿用全局
+                <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px">ALERT_WEBHOOK_URL</code>，
+                因此可以为不同计划配不同的群。
+              </div>
+
+              <el-form label-width="90px" size="small">
+                <el-form-item label="机器人类型">
+                  <el-select v-model="notifyForm.notify_webhook_type" style="width:180px"
+                             :disabled="!notifyForm.notify_enabled" @change="saveNotifyConfig">
+                    <el-option label="跟随全局配置" value="" />
+                    <el-option label="飞书" value="feishu" />
+                    <el-option label="钉钉" value="dingtalk" />
+                    <el-option label="企业微信" value="wecom" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="Webhook">
+                  <el-input v-model="notifyForm.notify_webhook_url"
+                            :type="notifyUrlVisible ? 'text' : 'password'"
+                            placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxx（留空=用全局）"
+                            style="font-family:monospace" :disabled="!notifyForm.notify_enabled"
+                            @blur="saveNotifyConfig">
+                    <template #append>
+                      <el-button @click="notifyUrlVisible = !notifyUrlVisible"
+                                 :disabled="!notifyForm.notify_enabled">
+                        {{ notifyUrlVisible ? '隐藏' : '显示' }}
+                      </el-button>
+                    </template>
+                  </el-input>
+                </el-form-item>
+                <el-form-item label="通知时机">
+                  <el-checkbox-group v-model="notifyForm.notify_events"
+                                     :disabled="!notifyForm.notify_enabled" @change="saveNotifyConfig">
+                    <el-checkbox v-for="o in NOTIFY_EVENT_OPTIONS" :key="o.value" :value="o.value">
+                      {{ o.label }}
+                    </el-checkbox>
+                  </el-checkbox-group>
+                  <div style="font-size:12px;color:#909399">
+                    全不勾时默认只推“执行通过 / 执行失败 / 执行中断”，CI 高频触发时不会被开始消息刷屏
+                  </div>
+                </el-form-item>
+              </el-form>
+
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                <el-button type="primary" plain size="small" :loading="notifyTesting"
+                           :disabled="!notifyForm.notify_enabled" @click="sendNotifyTest">
+                  发送测试消息
+                </el-button>
+                <span v-if="notifyTestResult" class="notify-test-result"
+                      :class="notifyTestResult.success ? 'ntr-ok' : 'ntr-bad'">
+                  {{ notifyTestResult.detail }}
+                </span>
+              </div>
+
+              <div class="notify-tip">
+                卡片里的「查看报告」是一条带签名令牌的只读链接（默认 7 天失效），
+                群里没有账号的人也能点开。要生成该链接需后端配好
+                <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px">PUBLIC_BASE_URL</code>；
+                没配时通知仅发文字摘要，测试消息会提示“不带报告链接”。
+              </div>
+            </div>
+
             <!-- 使用说明 -->
             <el-divider />
             <div style="font-size: 14px; font-weight: 600; color: #303133; margin-bottom: 12px">
@@ -280,6 +385,10 @@
               </el-descriptions-item>
               <el-descriptions-item label="安全">
                 Token 可随时撤销，撤销后旧请求立即返回 401
+              </el-descriptions-item>
+              <el-descriptions-item label="结果通知">
+                上方「群机器人通知」选好时机后，执行结果会推成一张带「查看报告」按钮的卡片；
+                计划级地址优先于全局 <code style="background:#f0f0f0;padding:1px 5px;border-radius:3px">ALERT_WEBHOOK_URL</code>
               </el-descriptions-item>
             </el-descriptions>
           </div>
@@ -330,7 +439,7 @@
                 </div>
                 <div class="rc-stats">
                   <span class="rc-stat rc-stat-total">
-                    <el-icon size="11"><List /></el-icon> {{ row.total }} 步
+                    <el-icon size="11"><List /></el-icon> {{ row.total }} 次
                   </span>
                   <span class="rc-sep">·</span>
                   <span class="rc-stat rc-stat-pass">✓ {{ row.passed }} 通过</span>
@@ -413,8 +522,8 @@
     <!-- ── 添加步骤 Dialog ── -->
     <el-dialog v-model="stepDialogVisible" title="添加步骤" width="720px" destroy-on-close>
       <div class="step-dialog-toolbar">
-        <el-select v-model="stepFilterProject" placeholder="按项目筛选" clearable style="width:200px" @change="loadCandidateCases">
-          <el-option v-for="p in allProjects" :key="p.id" :label="p.name" :value="p.id" />
+        <el-select v-model="stepFilterProject" placeholder="按项目筛选" clearable filterable style="width:200px">
+          <el-option v-for="p in projectOptions" :key="p.id" :label="p.name" :value="p.id" />
         </el-select>
         <el-input v-model="stepSearchText" placeholder="搜索用例名称" clearable style="width:220px" />
       </div>
@@ -484,7 +593,7 @@
           </div>
           <div class="rsc-divider"></div>
           <div class="rsc-metric">
-            <div class="rsc-val">{{ reportDetail.total }}</div>
+            <div class="rsc-val">{{ reportStepCount }}</div>
             <div class="rsc-label">总步骤</div>
           </div>
           <div class="rsc-divider"></div>
@@ -501,6 +610,9 @@
           <div class="rsc-meta">
             <div class="rsc-plan-name">{{ reportDetail.plan_name }}</div>
             <div class="rsc-time">{{ formatDate(reportDetail.created_at) }}</div>
+            <div v-if="reportRunCount > reportStepCount" class="rsc-time" style="color:#909399">
+              含数据驱动共 {{ reportRunCount }} 次执行
+            </div>
           </div>
         </div>
 
@@ -573,6 +685,9 @@
                   {{ step.status === 'passed' ? '通过' : step.status === 'skipped' ? '跳过' : '失败' }}
                 </el-tag>
                 <strong class="ml-8">{{ step.case_name }}</strong>
+                <el-tag v-if="step.row_index" type="info" size="small" class="ml-8">
+                  数据第 {{ step.row_index }}/{{ step.row_total }} 行
+                </el-tag>
                 <el-text type="info" class="ml-8" size="small">{{ step.project_name }}</el-text>
                 <span class="step-method-url">
                   <el-tag :type="methodTagType(step.method)" size="small">{{ step.method }}</el-tag>
@@ -603,9 +718,19 @@
                   {{ key }} = {{ val }}
                 </el-tag>
               </div>
-              <el-collapse v-if="step.response_preview">
-                <el-collapse-item title="响应预览" name="preview">
-                  <pre class="response-preview">{{ step.response_preview }}</pre>
+              <el-collapse v-if="step.response_preview" class="step-preview-collapse">
+                <el-collapse-item name="preview">
+                  <template #title>
+                    <span class="sp-title">响应预览</span>
+                    <span v-if="isJsonResponse(step.response_preview)" class="sp-tag sp-tag-json">JSON</span>
+                    <span v-else class="sp-tag sp-tag-text">Text</span>
+                  </template>
+                  <div class="sp-bar">
+                    <el-button size="small" text class="sp-copy" @click.stop="copyResponseText(step.response_preview)">
+                      <el-icon><CopyDocument /></el-icon> 复制
+                    </el-button>
+                  </div>
+                  <pre class="response-preview-code" v-html="formatResponsePreview(step.response_preview)"></pre>
                 </el-collapse-item>
               </el-collapse>
             </el-card>
@@ -625,11 +750,12 @@ import {
   CircleCheck, CircleClose, RefreshRight, Clock, WarningFilled, Loading, Cpu, CopyDocument,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import api, { downloadPdf } from '../api'
+import api, { apiTestApi, downloadPdf } from '../api'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useAuthStore } from '../stores/auth'
 import WorkspaceRequired from '../components/WorkspaceRequired.vue'
 import { useWebSocket } from '../composables/useWebSocket'
+import { formatResponsePreview, isJsonResponse } from './ApiTest/resultFormat'
 
 const wsStore = useWorkspaceStore()
 const auth = useAuthStore()
@@ -657,11 +783,29 @@ const nextCronTime = computed(() => {
   return '请重启后端后在日志中确认'
 })
 
-// 切换计划时同步 Cron 配置
+// 群机器人通知表单（必须在下面那个 immediate watch 之前声明，否则初始化时踩 TDZ）
+const notifyForm = ref({
+  notify_enabled: true, notify_webhook_type: '', notify_webhook_url: '', notify_events: [],
+})
+const notifyUrlVisible = ref(false)
+const notifySaving = ref(false)
+const notifyTesting = ref(false)
+const notifyTestResult = ref(null)
+
+// 切换计划时同步 Cron 与通知配置
 watch(activePlan, (plan) => {
   if (plan) {
     cronEnabled.value = plan.cron_enabled || false
     cronExpr.value = plan.cron_expr || ''
+    notifyForm.value = {
+      // 新建的计划没有这个字段，默认当成开启（与后端列默认值一致）
+      notify_enabled: plan.notify_enabled !== false,
+      notify_webhook_type: plan.notify_webhook_type || '',
+      notify_webhook_url: plan.notify_webhook_url || '',
+      notify_events: (plan.notify_events || '').split(',').filter(Boolean),
+    }
+    notifyUrlVisible.value = false
+    notifyTestResult.value = null
   }
 }, { immediate: true })
 
@@ -681,6 +825,64 @@ const saveCronConfig = async () => {
 }
 
 const hasWebhookToken = computed(() => !!(activePlan.value && activePlan.value.webhook_token))
+
+// ── 群机器人通知（配置写回服务端 test_plans 表，对所有人生效）──
+const NOTIFY_EVENT_OPTIONS = [
+  { value: 'start', label: '开始执行' },
+  { value: 'success', label: '执行通过' },
+  { value: 'failed', label: '执行失败' },
+  { value: 'aborted', label: '执行中断' },
+]
+
+const saveNotifyConfig = async () => {
+  if (!activePlanId.value) return
+  notifySaving.value = true
+  try {
+    const f = notifyForm.value
+    const body = {
+      notify_enabled: f.notify_enabled,
+      notify_webhook_type: f.notify_webhook_type,
+      notify_webhook_url: f.notify_webhook_url,
+      notify_events: f.notify_events.join(','),
+    }
+    await api.put(`/test-plans/${activePlanId.value}`, body)
+    // 同步回计划对象，否则切走再切回会被旧值覆盖
+    Object.assign(activePlan.value, body)
+    notifyTestResult.value = null
+  } catch (e) {
+    ElMessage.error('通知配置保存失败：' + (e?.response?.data?.detail || e?.message))
+  } finally {
+    notifySaving.value = false
+  }
+}
+
+const sendNotifyTest = async () => {
+  if (!activePlanId.value) return
+  notifyTesting.value = true
+  notifyTestResult.value = null
+  try {
+    // 把编辑框里的草稿一起传过去，允许“还没保存就先试一次”
+    const res = await api.post(`/test-plans/${activePlanId.value}/notify-test`, {
+      notify_webhook_url: notifyForm.value.notify_webhook_url,
+      notify_webhook_type: notifyForm.value.notify_webhook_type,
+    })
+    if (res.success) {
+      notifyTestResult.value = {
+        success: true,
+        detail: res.has_report_link
+          ? '已推送到群，请看卡片（含报告直达链接）'
+          : '已推送到群，但卡片不带报告链接：后端未配 PUBLIC_BASE_URL',
+      }
+    } else {
+      notifyTestResult.value = { success: false, detail: res.detail || '推送失败' }
+      ElMessage.warning('机器人拒收了本次推送，请检查 Webhook 地址与机器人的安全设置')
+    }
+  } catch (e) {
+    notifyTestResult.value = { success: false, detail: e?.response?.data?.detail || e?.message || '请求失败' }
+  } finally {
+    notifyTesting.value = false
+  }
+}
 
 const webhookTriggerUrl = computed(() => {
   if (!activePlan.value?.webhook_token) return ''
@@ -738,7 +940,66 @@ const executionProgress = ref({ current: 0, total: 0, currentName: '', failed: 0
 let runningTimer = null   // 超时兜底定时器
 
 // 步骤日志（执行面板）
-const stepLogs = ref([])   // [{stepNum, case_name, status, duration_ms, method, status_code, error}]
+const stepLogs = ref([])   // [{stepNum, case_name, status, duration_ms, method, status_code, error, rowDone, rowTotal, failedRows}]
+
+// 可引用的数据集（属于当前空间，跨项目可用）
+const datasets = ref([])
+const datasetsLoaded = ref(false)
+
+async function loadDatasets() {
+  try {
+    datasets.value = await apiTestApi.listDatasets(null, wsStore.currentId) || []
+    datasetsLoaded.value = true
+  } catch {
+    datasets.value = []
+  }
+}
+
+// 列表还没回来时不能断言“已删除”，否则一进页面就闪一条假警告
+function datasetKnown(id) {
+  if (!datasetsLoaded.value) return true
+  return datasets.value.some(d => d.id === id)
+}
+
+function asList(x) {
+  // 空报告的 details 在旧数据里可能是 {}，直接 .map 会把整个页面打崩
+  return Array.isArray(x) ? x : []
+}
+
+// 报告里的 details 现在按数据行展开，且禁用步骤不占号，
+// 用下标对位会错行，所以按“启用中的第几步”聚合同一步的多行结果
+const enabledSeq = computed(() => {
+  const m = new Map()
+  let n = 0
+  for (const s of (activePlan.value?.steps || [])) {
+    if (s.enabled) { n += 1; m.set(s.id, n) }
+  }
+  return m
+})
+
+const lastResultByStep = computed(() => {
+  const map = new Map()
+  for (const d of asList(lastReport.value?.details)) {
+    const cur = map.get(d.step) || { total: 0, passed: 0, failed: 0 }
+    cur.total += 1
+    if (d.status === 'passed') cur.passed += 1
+    else cur.failed += 1        // 跳过不算通过：用例被删了不能给个绿灯
+    map.set(d.step, cur)
+  }
+  return map
+})
+
+function lastResultOf(row) {
+  const seq = enabledSeq.value.get(row.id)
+  return seq ? (lastResultByStep.value.get(seq) || null) : null
+}
+
+const reportDetails = computed(() => asList(reportDetail.value?.details))
+const reportStepCount = computed(() => new Set(reportDetails.value.map(d => d.step)).size)
+const reportRunCount = computed(() => reportDetails.value.length)
+
+const execRunTotal = computed(
+  () => stepLogs.value.reduce((n, l) => n + (l.rowTotal || 1), 0))
 
 // 新建/编辑对话框
 const planDialogVisible = ref(false)
@@ -747,7 +1008,6 @@ const planForm = ref({ name: '', description: '', proxy_url: '', hosts_map: '' }
 
 // 添加步骤对话框
 const stepDialogVisible = ref(false)
-const allProjects = ref([])
 const allCases = ref([])         // 全部用例（含 project_name）
 const stepFilterProject = ref(null)
 const stepSearchText = ref('')
@@ -785,6 +1045,16 @@ const filteredCandidateCases = computed(() => {
   if (stepFilterProject.value) list = list.filter(c => c.project_id === stepFilterProject.value)
   if (stepSearchText.value) list = list.filter(c => c.name.includes(stepSearchText.value))
   return list
+})
+
+// 项目筛选项直接从已加载的候选用例里派生：保证下拉与实际有用例的项目一致，
+// 也不再依赖 /api-test/projects（非 admin 且不带 workspace_id 时该接口会返回空导致下拉“无数据”）
+const projectOptions = computed(() => {
+  const seen = new Map()
+  for (const c of allCases.value) {
+    if (c.project_id != null && !seen.has(c.project_id)) seen.set(c.project_id, c.project_name)
+  }
+  return [...seen.entries()].map(([id, name]) => ({ id, name }))
 })
 
 // AI 分析文本 → 结构化区块（支持 ## 标题、数字列表、- 无序列表、**bold**、`code`）
@@ -870,6 +1140,13 @@ async function copyAnalysis() {
   }
 }
 
+// 复制单步响应预览（与接口测试报告展开明细同一交互）
+function copyResponseText(text) {
+  navigator.clipboard.writeText(text || '')
+    .then(() => ElMessage.success('已复制'))
+    .catch(() => ElMessage.error('复制失败'))
+}
+
 // ── 数据加载 ──────────────────────────────────────────────────────────────────
 async function loadPlans() {
   const res = await api.get(`/test-plans`, { params: wsStore.currentId ? { workspace_id: wsStore.currentId } : {} })
@@ -888,6 +1165,8 @@ async function selectPlan(id) {
 async function loadPlanDetail(id) {
   const res = await api.get(`/test-plans/${id}`)
   activePlan.value = res
+  // 不 await：数据集下拉晚一帧不影响步骤表先渲染出来
+  loadDatasets()
 }
 
 async function loadPlanReports(id) {
@@ -901,9 +1180,19 @@ async function fetchReportDetail(id) {
   return res
 }
 
-async function loadAllProjects() {
-  const res = await api.get(`/api-test/projects`)
-  allProjects.value = res
+// 刷新：拉最新数据，并让「执行监控面板」这种过程态退场。
+// 面板只在执行时才该占着视线，跑完了还赖在那里会把步骤表整块挡住，
+// 而用户点刷新想看的恰恰是步骤表和「上次结果」有没有更新。
+async function refreshPlan() {
+  if (!activePlanId.value) return
+  await loadPlanDetail(activePlanId.value)
+  // 上次结果靠 lastReport 渲染，只刷步骤等于刷不出新结果那一列
+  await loadPlanReports(activePlanId.value)
+  // 执行中不能清：日志一清空 WS 的 plan_step_done 就找不到对应条目，进度条会直接瞎掉
+  if (!running.value) {
+    stepLogs.value = []
+    executionProgress.value = { current: 0, total: 0, currentName: '', failed: 0, passed: 0 }
+  }
 }
 
 async function loadCandidateCases() {
@@ -991,7 +1280,6 @@ async function openAddStepDialog() {
   selectedCases.value = []
   stepSearchText.value = ''
   stepFilterProject.value = null
-  await loadAllProjects()
   await loadCandidateCases()
   stepDialogVisible.value = true
 }
@@ -1029,12 +1317,15 @@ async function deleteStep(row) {
 }
 
 async function toggleStep(row) {
-  // 前端已修改 row.enabled，批量替换步骤保存
+  // 前端已修改 row.enabled / row.dataset_id，批量替换步骤保存。
+  // replace 在后端是“先全删再重插”，所以这里漏一个字段就等于抹掉一份配置，
+  // dataset_id 忘了带上会把用户绑好的数据驱动静默退回“只跑一次”
   const steps = activePlan.value.steps.map((s, i) => ({
     case_id: s.case_id,
     case_project_id: s.case_project_id,
     sort_order: i,
     enabled: s.enabled,
+    dataset_id: s.dataset_id ?? null,
   }))
   await api.post(`/test-plans/${activePlanId.value}/steps`, { steps, replace: true })
 }
@@ -1062,7 +1353,12 @@ function forceResetRunning() {
   running.value = false
   clearRunningTimer()
   executionProgress.value = { current: 0, total: 0, currentName: '', failed: 0, passed: 0 }
-  stepLogs.value.forEach(l => { if (l.status === 'running' || l.status === 'pending') l.status = 'skipped' })
+  stepLogs.value.forEach(l => {
+    if (l.status === 'running' || l.status === 'pending') {
+      l.status = 'skipped'
+      l.rowDone = l.rowTotal || 1
+    }
+  })
   ElMessage.info('已强制停止等待，执行可能仍在后台运行')
   loadPlans()
   if (activePlanId.value) loadPlanDetail(activePlanId.value)
@@ -1091,6 +1387,10 @@ async function runPlan(force = false) {
       method: '',
       status_code: null,
       error: '',
+      // 步骤没绑时后端会回退到用例默认数据集，真实行数以 WS 消息为准
+      rowTotal: 1,
+      rowDone: 0,
+      failedRows: 0,
     }))
   startRunningTimer()
   try {
@@ -1181,22 +1481,38 @@ function handleWsMessage(msg) {
   if (msg.type === 'plan_step_start' && msg.plan_id === activePlanId.value) {
     executionProgress.value.current = msg.step
     executionProgress.value.total = msg.total
-    executionProgress.value.currentName = msg.case_name
+    executionProgress.value.currentName = msg.row_total > 1
+      ? `${msg.case_name}（${msg.row_total} 行数据）`
+      : msg.case_name
     // 更新步骤日志状态
     const log = stepLogs.value.find(l => l.stepNum === msg.step)
     if (log) {
       log.status = 'running'
       log.case_name = msg.case_name || log.case_name
+      log.rowTotal = msg.row_total || 1
+      log.rowDone = 0
     }
   }
   if (msg.type === 'plan_step_done' && msg.plan_id === activePlanId.value) {
     const log = stepLogs.value.find(l => l.stepNum === msg.step)
     if (log) {
-      log.status = msg.status || 'failed'
-      log.duration_ms = msg.duration_ms || 0
-      log.method = msg.method || ''
-      log.status_code = msg.status_code || null
-      log.error = msg.error || ''
+      log.rowTotal = msg.row_total || log.rowTotal || 1
+      log.rowDone = (log.rowDone || 0) + 1
+      // 一步多行的耗时累加才是这步真实花掉的时间，取最后一行会少报一大截
+      log.duration_ms = (log.duration_ms || 0) + (msg.duration_ms || 0)
+      log.method = msg.method || log.method
+      log.status_code = msg.status_code || log.status_code || null
+      if (msg.status !== 'passed') {
+        log.failedRows = (log.failedRows || 0) + 1
+        // 只留第一条错：后面的行一直在刷，错误信息跳动能把人看花，第一行往往是根因
+        if (!log.error) {
+          log.error = (msg.row && msg.row_total > 1) ? `第 ${msg.row} 行：${msg.error || ''}` : (msg.error || '')
+        }
+      }
+      // 所有数据行都回来了才算这一步结束，否则进度条会提前跑到 100%
+      log.status = log.rowDone >= log.rowTotal
+        ? (log.failedRows ? 'failed' : (msg.status || 'failed'))
+        : 'running'
     }
     if (msg.status === 'failed') executionProgress.value.failed++
     else executionProgress.value.passed++
@@ -1204,12 +1520,16 @@ function handleWsMessage(msg) {
   if (msg.type === 'plan_done' && msg.plan_id === activePlanId.value) {
     running.value = false
     clearRunningTimer()
+    // 每行都会回一条 done，总数取总执行次数而不是步数
     executionProgress.value.current = msg.total
     executionProgress.value.total = msg.total
     executionProgress.value.currentName = ''
     // 将所有仍在 pending/running 的步骤标记为 skipped
     stepLogs.value.forEach(l => {
-      if (l.status === 'pending' || l.status === 'running') l.status = 'skipped'
+      if (l.status === 'pending' || l.status === 'running') {
+        l.status = 'skipped'
+        l.rowDone = l.rowTotal || 1
+      }
     })
     const ok = msg.status === 'passed'
     ElMessage[ok ? 'success' : 'error'](
@@ -1292,6 +1612,29 @@ onUnmounted(() => {
   color: #909399;
 }
 .dot { color: #c0c4cc; }
+
+/* 群机器人通知配置区 */
+.notify-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.notify-tip {
+  margin-top: 14px;
+  padding: 10px 12px;
+  background: #f4f7fb;
+  border-left: 3px solid #a0cfff;
+  border-radius: 4px;
+  font-size: 12px;
+  color: #606266;
+  line-height: 1.7;
+}
+.notify-test-result {
+  font-size: 12px;
+}
+.notify-test-result.ntr-ok { color: #67c23a; }
+.notify-test-result.ntr-bad { color: #f56c6c; }
 
 .plan-detail {
   flex: 1;
@@ -1773,4 +2116,42 @@ onUnmounted(() => {
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+/* 响应预览：折叠头部的 JSON/Text 标签与工具栏 */
+.step-preview-collapse { margin-top: 8px; border-top: none; }
+.sp-title { font-size: 12px; font-weight: 500; color: #555; }
+.sp-tag {
+  border-radius: 3px;
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 18px;
+  margin-left: 6px;
+}
+.sp-tag-json { background: #e6f4ff; color: #1677ff; }
+.sp-tag-text { background: #f0f0f0; color: #888; }
+.sp-bar { display: flex; justify-content: flex-end; margin-bottom: 4px; }
+.sp-copy { height: 18px; font-size: 11px; color: #999; padding: 0; }
+
+/* 响应内容代码块（与接口测试报告展开明细同款暗色高亮） */
+.response-preview-code {
+  background: #1e1e2e;
+  color: #cdd6f4;
+  padding: 10px 14px;
+  border-radius: 6px;
+  margin: 0;
+  max-height: 460px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-x: hidden;
+  font-family: 'SFMono-Regular', Consolas, 'Courier New', monospace;
+  font-size: 11.5px;
+  line-height: 1.65;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.response-preview-code :deep(.rp-key)  { color: #89b4fa; }
+.response-preview-code :deep(.rp-str)  { color: #a6e3a1; }
+.response-preview-code :deep(.rp-num)  { color: #fab387; }
+.response-preview-code :deep(.rp-bool) { color: #cba6f7; }
+.response-preview-code :deep(.rp-null) { color: #6c7086; font-style: italic; }
 </style>

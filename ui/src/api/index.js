@@ -51,6 +51,21 @@ api.interceptors.response.use(
 export default api
 
 /**
+ * 读取接口错误信息。responseType=blob 的请求（下载类）失败时，
+ * 错误体也是 Blob，需先转文本再解出后端 detail，否则只能看到「Request failed with status code 401」。
+ * @param {Error} e axios 异常
+ */
+export async function readApiError(e) {
+  const data = e?.response?.data
+  if (data instanceof Blob) {
+    try {
+      return JSON.parse(await data.text())?.detail || e.message || '请求失败'
+    } catch { return e.message || '请求失败' }
+  }
+  return data?.detail || e?.message || '请求失败'
+}
+
+/**
  * 通用 PDF 下载辅助：用 axios（携带 Authorization）fetch 二进制流，
  * 再以 <a> blob URL 触发下载，避免 window.open 丢失 token 的问题。
  * @param {string} url      后端 PDF 路径，如 /api/v1/pentest/tasks/1/pdf
@@ -76,45 +91,6 @@ export async function downloadPdf(url, filename) {
   }
 }
 
-export const taskApi = {
-  create: (data) => api.post('/tasks', data),
-  list: (params) => api.get('/tasks', { params }),
-  get: (id) => api.get(`/tasks/${id}`),
-  update: (id, data) => api.put(`/tasks/${id}`, data),
-  delete: (id) => api.delete(`/tasks/${id}`)
-}
-
-export const caseApi = {
-  list: (taskId) => api.get(`/tasks/${taskId}/cases`),
-  get: (id) => api.get(`/cases/${id}`),
-  getSteps: (id) => api.get(`/cases/${id}/steps`),
-  create: (data) => api.post('/cases', data),
-  update: (id, data) => api.put(`/cases/${id}`, data),
-  delete: (id) => api.delete(`/cases/${id}`),
-  generate: (taskId, options = {}, config = {}) => api.post(`/cases/generate/${taskId}`, options, { timeout: 600000, ...config }),
-  planScenes: (taskId, data = {}) => api.post(`/cases/plan-scenes/${taskId}`, data, { timeout: 180000 }),
-  getScenePlan: (taskId) => api.get(`/cases/scene-plan/${taskId}`),
-  markSceneRecorded: (taskId, sceneId, recorded = true) => api.patch(`/cases/scene-plan/${taskId}/mark-recorded`, { scene_id: sceneId, recorded }),
-  optimize: (taskId, wsClientId = 'cases_gen') => api.post(`/cases/optimize/${taskId}`, { ws_client_id: wsClientId }, { timeout: 300000 }),
-  coverage: (taskId) => api.get(`/cases/coverage/${taskId}`),
-  // 文档变更检测与增量更新
-  docDiffCheck: (taskId, data) => api.post(`/cases/doc-diff-check/${taskId}`, data, { timeout: 120000 }),
-  incrementalUpdate: (taskId, data) => api.post(`/cases/incremental-update/${taskId}`, data, { timeout: 420000 }),
-  // 用例自我修正 & 覆盖率补全
-  selfCorrect: (taskId, data) => api.post(`/cases/self-correct/${taskId}`, data, { timeout: 300000 }),
-  fillGaps: (taskId, data) => api.post(`/cases/fill-gaps/${taskId}`, data, { timeout: 300000 }),
-  autoFix: (taskId, data) => api.post(`/cases/auto-fix/${taskId}`, data, { timeout: 600000 }),
-  // 获取最近一次执行的失败用例（静默请求，不弹全局错误）
-  latestFailedCases: (taskId) => api.get(`/cases/latest-failed/${taskId}`, { skipGlobalError: true }),
-}
-
-export const executeApi = {
-  execute: (data) => api.post('/execute', data, { timeout: 600000 }),
-  pause: () => api.post('/agent/pause'),
-  resume: () => api.post('/agent/resume'),
-  stop: () => api.post('/agent/stop')
-}
-
 export const documentApi = {
   upload: (file) => {
     const formData = new FormData()
@@ -123,50 +99,59 @@ export const documentApi = {
       headers: { 'Content-Type': 'multipart/form-data' }
     })
   },
+  // 上传整个需求文件夹：files 为原生 File 数组，relPaths 是同序的 webkitRelativePath
+  uploadFolder: (files, relPaths, batchId = '') => {
+    const formData = new FormData()
+    files.forEach((f) => formData.append('files', f))
+    relPaths.forEach((rp) => formData.append('rel_paths', rp || ''))
+    if (batchId) formData.append('batch_id', batchId)
+    return api.post('/upload/documents', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 300000,
+    })
+  },
+  // 直接引用本机需求文件夹 / 文档（服务与文档同机的本地部署场景）
+  fromPath: (path) => api.post('/upload/document-from-path', { path }),
+  // 上传需求图片（原型图 / 界面截图 / 流程图）：与文档共用 /upload/documents，
+  // 服务端把图片统一落到批次目录的 images/ 子目录，返回 image_paths 供视觉模型解读
+  uploadImages: (files, batchId = '') => {
+    const formData = new FormData()
+    files.forEach((f) => formData.append('files', f))
+    files.forEach((f) => formData.append('rel_paths', `images/${f.name}`))
+    if (batchId) formData.append('batch_id', batchId)
+    return api.post('/upload/documents', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 300000,
+    })
+  },
   parse: (path) => api.post('/parse/document', { document_path: path })
-}
-
-export const pageApi = {
-  parse: (url, browser, taskId) => api.post('/parse/page', { url, browser, task_id: taskId }, { timeout: 120000 })
-}
-
-export const commandApi = {
-  send: (message) => api.post('/command', { message })
-}
-
-export const reportApi = {
-  get: (taskId) => api.get(`/tasks/${taskId}/report`),
-  list: (workspaceId = null, taskId = null) => api.get(`/reports`, {
-    params: {
-      ...(workspaceId ? { workspace_id: workspaceId } : {}),
-      ...(taskId      ? { task_id: taskId }           : {}),
-    }
-  }),
-  getById: (reportId) => api.get(`/reports/${reportId}`),
-  getProgress: (reportId) => api.get(`/reports/${reportId}/progress`),
-  delete: (reportId) => api.delete(`/reports/${reportId}`),
-  deleteBatch: (reportIds) => api.delete(`/reports`, { data: reportIds }),
-  exportHtml: (reportId) => window.open(`/api/v1/reports/${reportId}/export`, '_blank'),
-  exportPdf: (reportId, name) => downloadPdf(`/reports/${reportId}/pdf`, `${name || `report_${reportId}`}.pdf`),
-}
-
-export const agentApi = {
-  getState: () => api.get('/agent/state')
 }
 
 export const aiCaseApi = {
   generate: (data, signal) => api.post('/ai-cases/generate', data, { timeout: 420000, signal }),
-  optimize: (id, signal) => api.post(`/ai-cases/${id}/optimize`, {}, { timeout: 300000, signal }),
+  // 取消生成：后端只把状态置为 cancelling 并立即返回，真正停下靠生成侧协作式探针；
+  // 已生成的部分照常保留入库，最终状态 cancelled（等 ai_gen_cancelled 推送或轮询确认）
+  cancelGenerate: (id) => api.post(`/ai-cases/${id}/cancel`),
   coverage: (id) => api.get(`/ai-cases/${id}/coverage`),
   list: (workspaceId = null) => api.get('/ai-cases', { params: workspaceId ? { workspace_id: workspaceId } : {} }),
   getById: (id) => api.get(`/ai-cases/${id}`),
-  downloadUrl: (id, format) => `/api/v1/ai-cases/${id}/download?format=${format}`,
-  exportExcel: (id) => api.get(`/ai-cases/${id}/export-excel`, { responseType: 'blob', timeout: 30000 }),
+  // 下载必须走 axios：后端 /download 要求登录，window.open 不会带 Authorization 头会被 401 拦下
+  // skipGlobalError：blob 请求的错误体是 Blob，全局提示会弹出二进制对象，交由调用方解出 detail
+  downloadBlob: (id, format) => api.get(`/ai-cases/${id}/download`, {
+    params: { format }, responseType: 'blob', timeout: 120000, skipGlobalError: true,
+  }),
+  exportExcel: (id) => api.get(`/ai-cases/${id}/export-excel`, {
+    responseType: 'blob', timeout: 60000, skipGlobalError: true,
+  }),
   delete: (id) => api.delete(`/ai-cases/${id}`),
   // 单条用例 CRUD
   addCase: (recordId, data) => api.post(`/ai-cases/${recordId}/cases`, data),
   updateCase: (recordId, caseId, data) => api.put(`/ai-cases/${recordId}/cases/${caseId}`, data),
   deleteCase: (recordId, caseId) => api.delete(`/ai-cases/${recordId}/cases/${caseId}`),
+  // 测试点 CRUD：编号按模块独立，编辑/删除必须带 module 定位；新增小点传 parent_id
+  addPoint: (recordId, data) => api.post(`/ai-cases/${recordId}/points`, data),
+  updatePoint: (recordId, pointId, data, module) => api.put(`/ai-cases/${recordId}/points/${pointId}`, data, { params: { module } }),
+  deletePoint: (recordId, pointId, module) => api.delete(`/ai-cases/${recordId}/points/${pointId}`, { params: { module } }),
   // 文档变更检测与增量更新
   diffCheck: (id, data) => api.post(`/ai-cases/${id}/diff-check`, data, { timeout: 120000 }),
   incrementalUpdate: (id, data, signal) => api.post(`/ai-cases/${id}/incremental-update`, data, { timeout: 420000, signal }),
@@ -191,6 +176,8 @@ export const apiTestApi = {
   updateCase: (id, data) => api.put(`/api-test/cases/${id}`, data),
   deleteCases: (ids) => api.delete('/api-test/cases', { data: ids }),
   generateCases: (projectId, data) => api.post(`/api-test/projects/${projectId}/cases/generate`, data, { timeout: 300000 }),
+  // 生成任务状态：切菜单会把本页卸载、WS 一起关掉，回来靠它把进度与结果接回来
+  genStatus: (projectId) => api.get(`/api-test/projects/${projectId}/gen-status`),
   importCases: (projectId, formData) => api.post(`/api-test/projects/${projectId}/cases/import`, formData, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 60000 }),
   dataDrivenExecute: (projectId, caseId, formData) => api.post(`/api-test/projects/${projectId}/cases/${caseId}/data-driven`, formData, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 600000 }),
   // 代码分析
@@ -205,6 +192,64 @@ export const apiTestApi = {
   deleteReport: (reportId) => api.delete(`/api-test/reports/${reportId}`),
   deleteReportsBatch: (ids) => api.delete(`/api-test/reports/batch`, { data: ids }),
   listBuiltinFunctions: () => api.get('/api-test/builtin-functions'),
+  // 附件库：multipart 用例的「文件参数」，上传一次后按 att:<id> 被多个用例引用
+  listAttachments: (projectId = null, workspaceId = null) => api.get('/api-test/attachments', {
+    params: { ...(projectId ? { project_id: projectId } : {}), ...(workspaceId ? { workspace_id: workspaceId } : {}) },
+  }),
+  uploadAttachment: (file, projectId = null, name = '') => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (projectId) fd.append('project_id', projectId)
+    if (name) fd.append('name', name)
+    return api.post('/api-test/attachments', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120000,
+    })
+  },
+  deleteAttachment: (id, force = false) => api.delete(`/api-test/attachments/${id}`, { params: force ? { force: true } : {} }),
+  // 数据集：CSV 解析后入库，供数据驱动、测试计划步骤、定时任务复用
+  listDatasets: (projectId = null, workspaceId = null) => api.get('/api-test/datasets', {
+    params: { ...(projectId ? { project_id: projectId } : {}), ...(workspaceId ? { workspace_id: workspaceId } : {}) },
+  }),
+  uploadDataset: (file, { projectId = null, name = '', keepSpaces = false } = {}) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (projectId) fd.append('project_id', projectId)
+    if (name) fd.append('name', name)
+    fd.append('keep_spaces', keepSpaces ? 'true' : 'false')
+    return api.post('/api-test/datasets', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120000,
+    })
+  },
+  getDataset: (id, previewRows = null) => api.get(`/api-test/datasets/${id}`, {
+    params: previewRows ? { preview_rows: previewRows } : {},
+  }),
+  deleteDataset: (id, force = false) => api.delete(`/api-test/datasets/${id}`, { params: force ? { force: true } : {} }),
+  // 生成方法论技能：列出/启停都会影响 AI 生成用例的提示词，状态存服务端 metadata.yaml
+  generationSkills: () => api.get('/api-test/generation-skills'),
+  setGenerationSkill: (name, enabled) => api.put(`/api-test/generation-skills/${name}`, { enabled }),
+}
+
+/**
+ * 只读分享接口（IM 通知卡片里的链接）：靠链接自带的签名令牌 st 鉴权。
+ * skipGlobalError：令牌失效时让页面自己渲染“链接已过期”的说明，
+ * 而不是弹一个全局错误框把不明情况的收件人吓退。
+ */
+export const shareApi = {
+  planReport: (id, st) => api.get(`/shared/plan-reports/${id}`, {
+    params: { st }, skipGlobalError: true,
+  }),
+  planReportPdf: (id, st) => api.get(`/shared/plan-reports/${id}/pdf`, {
+    params: { st }, responseType: 'blob', timeout: 120000, skipGlobalError: true,
+  }),
+}
+
+export const mockApi = {
+  // AI 生成 Mock 规则预览（同步，不落库）；单次 LLM 调用，超时给足 90s
+  aiGenerate: (data) => api.post('/mock/ai-generate', data, { timeout: 120000 }),
+  // 预览确认后批量落库
+  batchCreate: (rules) => api.post('/mock/rules/batch', { rules }),
+  // 试渲染（把 Mock.js 子集模板渲染一次供预览）
+  renderPreview: (data) => api.post('/mock/render-preview', data),
 }
 
 export const scriptApi = {
@@ -225,13 +270,6 @@ export const gvarApi = {
   ),
   update: (id, data) => api.put(`/global-vars/${id}`, data),
   delete: (id) => api.delete(`/global-vars/${id}`),
-}
-
-export const elementAliasApi = {
-  list:   (taskId) => api.get(`/tasks/${taskId}/element-aliases`),
-  create: (taskId, data) => api.post(`/tasks/${taskId}/element-aliases`, data),
-  update: (taskId, id, data) => api.put(`/tasks/${taskId}/element-aliases/${id}`, data),
-  delete: (taskId, id) => api.delete(`/tasks/${taskId}/element-aliases/${id}`),
 }
 
 export const userApi = {
@@ -263,34 +301,4 @@ export const pentestApi = {
   exportPdf:    (id, name) => downloadPdf(`/pentest/tasks/${id}/pdf`, `${name || `pentest_${id}`}.pdf`),
 }
 
-// ── 方案C：录制 / 环境变量 / 多浏览器 / pytest 导出 ───────────────────────────
-
-export const recordingApi = {
-  // taskId, url, browserType → POST /recording/start { task_id, url, browser_type }
-  start:  (taskId, url = '', browserType = 'chromium') =>
-    api.post('/recording/start', { task_id: taskId, url, browser_type: browserType }, { timeout: 60000 }),
-  // sessionId → POST /recording/stop  { session_id }，无 sessionId 时传 task_id 兜底
-  stop: (sessionId, taskId) => api.post('/recording/stop', sessionId ? { session_id: sessionId } : { task_id: taskId }),
-  status: (sessionId)                  => api.get(`/recording/status/${sessionId}`),
-  // taskId, steps, name → POST /recording/save  { task_id, steps, name, page_title, replace_case_id }
-  save:   (taskId, steps, name = '', pageTitle = '', replaceCaseId = null) =>
-    api.post('/recording/save', { task_id: taskId, steps, name, page_title: pageTitle, replace_case_id: replaceCaseId }),
-}
-
-export const envVarApi = {
-  list:   (taskId)      => api.get(`/tasks/${taskId}/env-vars`),
-  // create 映射到 upsert 端点
-  create: (taskId, d)   => api.post(`/tasks/${taskId}/env-vars`, d),
-  // delete 只需 varId（后端通过 id 定位）
-  delete: (id)          => api.delete(`/env-vars/${id}`),
-}
-
-export const multiBrowserApi = {
-  execute: (data) => api.post('/execute/multi-browser', data),
-}
-
-export const pytestExportApi = {
-  // export → 生成 + 下载，返回 Blob
-  export: (taskId, opts = {}) =>
-    api.post(`/tasks/${taskId}/export/pytest`, opts, { responseType: 'blob' }),
-}
+// ── 说明：WebUI 自动化模块（录制 / 任务级环境变量 / 多浏览器 / pytest 导出）已移除

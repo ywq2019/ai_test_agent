@@ -60,37 +60,38 @@
             </el-upload>
             <el-button type="danger" :icon="Delete" @click="() => deleteCases()"
               :disabled="selectedCases.length === 0">删除选中({{ selectedCases.length }})</el-button>
-            <el-button :icon="Refresh" @click="loadCases" :loading="refreshing">刷新</el-button>
+            <el-button :icon="Refresh" @click="refreshCases" :loading="refreshing">刷新</el-button>
             <el-button style="margin-left:auto" @click="showScriptDialog">脚本函数</el-button>
             <el-button @click="showGvarDialog">全局变量</el-button>
           </div>
 
-          <!-- 生成进度 -->
-          <div v-if="generating || genProgress > 0" class="gen-progress-wrap">
+          <!-- 生成进度：跑完就收起，只有失败才留着（见 finishGenTask） -->
+          <div v-if="generating || genError || genProgress > 0" class="gen-progress-wrap">
             <div class="gen-progress-head">
               <div style="display:flex;align-items:center;gap:8px">
                 <el-icon v-if="generating" class="is-loading" style="color:#409eff;font-size:17px"><Loading /></el-icon>
+                <el-icon v-else-if="genError" color="#f56c6c" style="font-size:17px"><CircleCloseFilled /></el-icon>
                 <svg v-else viewBox="0 0 24 24" width="17" height="17" fill="none" style="flex-shrink:0">
                   <circle cx="12" cy="12" r="11" fill="#52c41a"/>
                   <path d="M7 12.5l3.5 3.5 6.5-7" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
-                <span style="font-size:14px;font-weight:600;color:#1a1a1a">{{ generating ? 'AI 正在生成接口用例' : '生成完成' }}</span>
+                <span style="font-size:14px;font-weight:600;color:#1a1a1a">{{ generating ? 'AI 正在生成接口用例' : (genError ? '生成失败' : '生成完成') }}</span>
               </div>
-              <span class="gen-pct-badge" :style="genProgress===100 ? 'color:#52c41a' : ''">{{ genProgress }}%</span>
+              <span v-if="!genError" class="gen-pct-badge" :style="genProgress===100 ? 'color:#52c41a' : ''">{{ genProgress }}%</span>
             </div>
 
-            <el-progress :percentage="genProgress" :striped="generating" :striped-flow="generating"
+            <el-progress v-if="!genError" :percentage="genProgress" :striped="generating" :striped-flow="generating"
               :stroke-width="8" :show-text="false"
               :status="!generating && genProgress===100 ? 'success' : ''"
               style="margin:8px 0 6px" />
 
             <div class="gen-stage-text">
-              <span class="gen-stage-dot" :class="{ pulsing: generating, done: !generating }"></span>
+              <span class="gen-stage-dot" :class="{ pulsing: generating, error: genError, done: !generating && !genError }"></span>
               {{ genStage }}
             </div>
 
             <!-- 步骤条 -->
-            <div class="gen-steps-row">
+            <div v-if="!genError" class="gen-steps-row">
               <template v-for="(step, i) in genStepDefs" :key="i">
                 <div class="gen-step-item" :class="{
                   'gstep-done':    genProgress >= step.end,
@@ -107,6 +108,10 @@
                 <div v-if="i < genStepDefs.length - 1" class="gstep-connector"
                   :class="{ 'connector-done': genProgress >= step.end }"></div>
               </template>
+            </div>
+
+            <div style="font-size:12px;color:#909399;margin-top:10px;line-height:1.6">
+              任务在后端运行，切到其他菜单不会中断，回来可继续看进度；期间重复提交会被后端拦下，避免落出一批重复用例
             </div>
           </div>
 
@@ -133,6 +138,15 @@
                   <div class="case-cell">
                     <el-tag :type="methodColor(row.method)" size="small" class="method-tag">{{ row.method }}</el-tag>
                     <span class="case-name">{{ row.name }}</span>
+                    <el-tooltip v-if="row.setup_cases?.length" placement="top">
+                      <template #content>
+                        <div style="max-width:260px;line-height:1.6">
+                          <div>执行本用例前会先跑：</div>
+                          <div v-for="sc in row.setup_cases" :key="`${sc.project_id}_${sc.case_id}`">· {{ sc.label }}</div>
+                        </div>
+                      </template>
+                      <el-tag size="small" type="warning" effect="plain" style="margin-left:6px;flex-shrink:0">前置 {{ row.setup_cases.length }}</el-tag>
+                    </el-tooltip>
                     <span style="font-size:11px;color:#c0c4cc;margin-left:6px">{{ row.path }}</span>
                   </div>
                 </template>
@@ -148,7 +162,7 @@
                 <el-switch v-if="!row._isGroup" v-model="row.enabled" @change="toggleCase(row)" />
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="120" fixed="right" align="center">
+            <el-table-column label="操作" width="150" fixed="right" align="center">
               <template #default="{ row }">
                 <div v-if="!row._isGroup" class="table-action-btns">
                   <el-tooltip content="编辑" placement="top" :show-after="400">
@@ -156,30 +170,45 @@
                       <el-icon><Edit /></el-icon>
                     </el-button>
                   </el-tooltip>
+                  <el-tooltip content="复制为新用例" placement="top" :show-after="400">
+                    <el-button size="small" plain circle @click="duplicateCase(row)">
+                      <el-icon><CopyDocument /></el-icon>
+                    </el-button>
+                  </el-tooltip>
                   <el-tooltip content="删除" placement="top" :show-after="400">
                     <el-button size="small" type="danger" plain circle @click="deleteCases([row.id])">
                       <el-icon><Delete /></el-icon>
                     </el-button>
                   </el-tooltip>
-                  <el-dropdown trigger="click" placement="bottom-end">
-                    <el-button size="small" plain circle>
-                      <el-icon><More /></el-icon>
-                    </el-button>
-                    <template #dropdown>
-                      <el-dropdown-menu>
-                        <el-dropdown-item>
-                          <el-upload :show-file-list="false" accept=".csv"
-                            :before-upload="(f) => handleDataDrivenFile(f, row)"
-                            style="display:block;width:100%">
-                            <div style="display:flex;align-items:center;gap:6px;padding:0 2px">
-                              <el-icon><List /></el-icon>
-                              <span>CSV 数据驱动</span>
+                  <el-tooltip content="更多（CSV 数据驱动）" placement="top" :show-after="400">
+                    <el-dropdown trigger="click" placement="bottom-end">
+                      <el-button size="small" plain circle>
+                        <el-icon><More /></el-icon>
+                      </el-button>
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item @click="openDataDrivenDialog(row)">
+                            <div style="display:flex;align-items:flex-start;gap:6px;padding:0 2px">
+                              <el-icon style="margin-top:3px"><List /></el-icon>
+                              <div style="line-height:1.35">
+                                <div>CSV 数据驱动</div>
+                                <div style="font-size:11px;color:#909399">上传 CSV，每行数据跑一次本用例</div>
+                              </div>
                             </div>
-                          </el-upload>
-                        </el-dropdown-item>
-                      </el-dropdown-menu>
-                    </template>
-                  </el-dropdown>
+                          </el-dropdown-item>
+                          <el-dropdown-item @click="goMockFromCase(row)">
+                            <div style="display:flex;align-items:flex-start;gap:6px;padding:0 2px">
+                              <el-icon style="margin-top:3px"><MagicStick /></el-icon>
+                              <div style="line-height:1.35">
+                                <div>转为 Mock</div>
+                                <div style="font-size:11px;color:#909399">基于本用例接口定义 AI 生成 Mock</div>
+                              </div>
+                            </div>
+                          </el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
+                  </el-tooltip>
                 </div>
               </template>
             </el-table-column>
@@ -295,14 +324,38 @@
 
               <!-- 结果表格 -->
               <div v-if="execResults.length > 0" class="unit-result-wrap">
-                <el-table :data="execResults" size="small" max-height="320" stripe
+                <el-table :data="execResults" size="small" max-height="560" stripe
+                  :row-key="(r) => `${r.case_id}_${r.row_index ?? ''}`"
                   :row-class-name="({ row }) => row.status === 'passed' ? 'result-pass-row' : 'result-fail-row'">
+                  <!-- 展开明细复用 CaseResultExpand 子组件，与「测试报告 - 报告详情」为同一份实现 -->
+                  <el-table-column type="expand">
+                    <template #default="{ row }">
+                      <case-result-expand :row="row" />
+                    </template>
+                  </el-table-column>
                   <el-table-column prop="method" label="方法" width="68">
                     <template #default="{ row }">
                       <el-tag :type="methodColor(row.method)" size="small">{{ row.method }}</el-tag>
                     </template>
                   </el-table-column>
-                  <el-table-column prop="case_name" label="用例" min-width="140" show-overflow-tooltip />
+                  <el-table-column v-if="hasCsvRows" label="数据行" width="78" align="center">
+                    <template #default="{ row }">
+                      <el-tooltip v-if="row.row_index" :content="csvRowText(row)" placement="top" :show-after="200">
+                        <span style="display:inline-block;padding:0 6px;border-radius:9px;background:#ecf5ff;color:#409eff;font-size:11px;font-weight:600;line-height:18px">#{{ row.row_index }}</span>
+                      </el-tooltip>
+                      <span v-else style="color:#bbb">—</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="case_name" label="用例" min-width="140" show-overflow-tooltip>
+                    <template #default="{ row }">
+                      <span>{{ row.case_name }}</span>
+                      <el-tooltip v-if="row.setup_results?.length" :content="setupTipText(row.setup_results)" placement="top">
+                        <span :style="{ marginLeft: '6px', padding: '0 5px', borderRadius: '3px', fontSize: '11px', lineHeight: '17px', background: setupAllOk(row.setup_results) ? '#f0f9eb' : '#fef0f0', color: setupAllOk(row.setup_results) ? '#67c23a' : '#f56c6c', cursor: 'default' }">
+                          前置{{ setupAllOk(row.setup_results) ? '✓' : '✗' }}
+                        </span>
+                      </el-tooltip>
+                    </template>
+                  </el-table-column>
                   <el-table-column prop="status_code" label="状态码" width="74" align="center" />
                   <el-table-column prop="duration_ms" label="耗时ms" width="80" align="right" />
                   <el-table-column prop="status" label="结果" width="68" align="center">
@@ -481,9 +534,7 @@
             <el-table-column type="selection" width="45" />
             <el-table-column prop="report_type" label="类型" width="80">
               <template #default="{ row }">
-                <el-tag :type="row.report_type === 'unit' ? 'primary' : 'warning'" size="small">
-                  {{ row.report_type === 'unit' ? '单测' : '压测' }}
-                </el-tag>
+                <el-tag :type="reportTypeTag(row.report_type)" size="small">{{ reportTypeShort(row.report_type) }}</el-tag>
               </template>
             </el-table-column>
             <el-table-column prop="total" label="总数" width="70" />
@@ -500,10 +551,13 @@
                 <span :style="passRateColor(row)">{{ passRate(row) }}%</span>
               </template>
             </el-table-column>
-            <el-table-column label="压测指标" min-width="200" show-overflow-tooltip>
+            <el-table-column label="关键指标" min-width="200" show-overflow-tooltip>
               <template #default="{ row }">
                 <span v-if="row.report_type === 'load' && row.summary">
                   TPS {{ row.summary.avg_tps }} | 均值 {{ row.summary.avg_ms }}ms | P95 {{ row.summary.p95_ms }}ms
+                </span>
+                <span v-else-if="row.report_type === 'data_driven' && row.summary">
+                  {{ row.summary.rows }} 行数据 | {{ (row.summary.columns || []).length }} 列<span v-if="row.summary.delay_ms"> | 间隔 {{ row.summary.delay_ms }}ms</span>
                 </span>
                 <span v-else style="color:#999;font-size:12px">—</span>
               </template>
@@ -511,7 +565,7 @@
             <el-table-column prop="created_at" label="时间" width="160" show-overflow-tooltip>
               <template #default="{ row }">{{ formatTime(row.created_at) }}</template>
             </el-table-column>
-            <el-table-column label="操作" width="200" fixed="right" align="center">
+            <el-table-column label="操作" width="250" fixed="right" align="center">
               <template #default="{ row }">
                 <div class="table-action-btns">
                   <el-button size="small" type="primary" plain @click="showReportDetail(row)">
@@ -741,6 +795,33 @@ async def create_order(user_id: int, product_id: int, quantity: int):
           />
         </el-tab-pane>
       </el-tabs>
+
+      <!-- 方法论技能：这些技能的建议会注入本次生成的 AI 提示词 -->
+      <div v-if="genSkillList.length" class="gen-skill-bar">
+        <div class="gsb-title">
+          <el-icon><MagicStick /></el-icon>
+          <span>参与本次生成的方法论技能</span>
+          <el-tooltip placement="top" effect="light"
+                      content="技能的方法论会追加到各阶段提示词中；启停保存在服务端 metadata.yaml，对所有人生成结果生效。需要查看全部技能请到「技能管理」。">
+            <span class="gsb-hint">?</span>
+          </el-tooltip>
+        </div>
+        <div class="gsb-items">
+          <div v-for="g in genSkillList" :key="g.name" class="gsb-item">
+            <el-switch :model-value="g.enabled" size="small"
+                       :loading="savingGenSkill === g.name"
+                       @change="(val) => toggleGenSkill(g, val)" />
+            <div class="gsb-text">
+              <span class="gsb-name">{{ g.display_name || g.name }}</span>
+              <el-tag size="small" type="info" effect="plain">{{ genStageText(g.stage) }}</el-tag>
+              <span class="gsb-desc">{{ g.description }}</span>
+              <span v-if="!g.active" class="gsb-warn">
+                <el-icon><WarningFilled /></el-icon> 未生效（已禁用或缺少 methodology.md）
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
       <template #footer>
         <el-button @click="genDialogVisible = false">取消</el-button>
         <el-button type="primary" @click="startGenerate" :loading="generating">开始生成</el-button>
@@ -763,8 +844,10 @@ async def create_order(user_id: int, product_id: int, quantity: int):
       @saved="() => { builtinFnList = [] }"
     />
 
-    <!-- 报告详情 Dialog -->
-    <el-dialog v-model="reportDetailVisible" title="报告详情" width="900px" top="3vh">
+    <!-- 报告详情 Dialog：必须 destroy-on-close，否则 el-table type=expand 会按 row-key
+         缓存上一个报告的展开内容——反复跑同一批用例时各报告 case_id 相同，会把首次渲染的
+         响应复用过来，表现为「所有接口都显示成第一个接口的返回数据」 -->
+    <el-dialog v-model="reportDetailVisible" title="报告详情" width="900px" top="3vh" destroy-on-close>
       <template v-if="selectedReport">
 
         <!-- ── 压测接口详情（仅压测报告） ── -->
@@ -807,7 +890,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
                     <div v-if="c.assertions?.length" class="lcd-block lcd-block-full">
                       <div class="lcd-block-title">断言规则</div>
                       <div v-for="(a, i) in c.assertions" :key="i" class="lcd-assertion">
-                        <el-tag size="small" type="info">{{ a.type === 'status_code' ? '状态码' : a.type === 'json_path' ? 'JSON Path' : '响应时间' }}</el-tag>
+                        <el-tag size="small" type="info">{{ assertTypeLabel(a) }}</el-tag>
                         <template v-if="a.type === 'status_code'">
                           <span class="lcd-eq">= {{ a.expected }}</span>
                         </template>
@@ -820,6 +903,14 @@ async def create_order(user_id: int, product_id: int, quantity: int):
                         </template>
                         <template v-else-if="a.type === 'response_time'">
                           <span class="lcd-eq">≤ {{ a.max_ms }} ms</span>
+                        </template>
+                        <template v-else-if="a.type === 'header'">
+                          <code class="lcd-k">{{ a.name || a.path }}</code>
+                          <span class="lcd-eq">{{ a.match_type || 'equals' }}</span>
+                          <code v-if="a.expected !== null && a.expected !== undefined" class="lcd-v">{{ a.expected }}</code>
+                        </template>
+                        <template v-else-if="a.type === 'response_size'">
+                          <span class="lcd-eq">{{ a.op || '<=' }} {{ a.expected }} 字节</span>
                         </template>
                       </div>
                     </div>
@@ -857,9 +948,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
         <!-- 基础统计 -->
         <el-descriptions :column="3" border size="small" style="margin-bottom:16px">
           <el-descriptions-item label="类型">
-            <el-tag :type="selectedReport.report_type === 'unit' ? 'primary' : 'warning'" size="small">
-              {{ selectedReport.report_type === 'unit' ? '接口单测' : '压力测试' }}
-            </el-tag>
+            <el-tag :type="reportTypeTag(selectedReport.report_type)" size="small">{{ reportTypeLabel(selectedReport.report_type) }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="时间">{{ formatTime(selectedReport.created_at) }}</el-descriptions-item>
           <el-descriptions-item label="通过率">
@@ -870,6 +959,35 @@ async def create_order(user_id: int, product_id: int, quantity: int):
           <el-descriptions-item label="失败">
             <span :style="selectedReport.failed > 0 ? 'color:#f56c6c' : ''">{{ selectedReport.failed }}</span>
           </el-descriptions-item>
+          <template v-if="selectedReport.report_type === 'data_driven' && selectedReport.summary">
+            <el-descriptions-item label="数据来源">
+              <template v-if="selectedReport.summary.source === 'dataset'">
+                <el-tag size="small" type="success">已入库数据集</el-tag>
+                <span style="margin-left:6px">{{ selectedReport.summary.dataset_name || ('#' + selectedReport.summary.dataset_id) }}</span>
+              </template>
+              <span v-else style="color:#909399">临时上传：{{ selectedReport.summary.source_file || '—' }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="数据行数">{{ selectedReport.summary.rows }}</el-descriptions-item>
+            <el-descriptions-item label="数据列">
+              <span style="font-family:monospace;font-size:12px">{{ colLabels(selectedReport.summary.columns, selectedReport.summary.types) || '—' }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="文件编码">{{ selectedReport.summary.encoding || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="行间隔">{{ selectedReport.summary.delay_ms || 0 }} ms</el-descriptions-item>
+            <el-descriptions-item v-if="selectedReport.summary.cap_note" label="行数口径">
+              <span style="color:#e6a23c">{{ selectedReport.summary.cap_note }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="selectedReport.summary.skipped_empty" label="跳过空行">
+              {{ selectedReport.summary.skipped_empty }}
+            </el-descriptions-item>
+            <el-descriptions-item v-if="selectedReport.summary.truncated" label="已截断">
+              <span style="color:#e6a23c">超出上限，仅执行前 {{ selectedReport.summary.rows }} 行</span>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="Object.keys(selectedReport.summary.renamed || {}).length" label="列名规范化">
+              <span style="font-family:monospace;font-size:12px">
+                <span v-for="(v, k) in selectedReport.summary.renamed" :key="k">{{ k }} → {{ v }}　</span>
+              </span>
+            </el-descriptions-item>
+          </template>
           <template v-if="selectedReport.report_type === 'load' && selectedReport.summary">
             <el-descriptions-item label="总请求数">{{ selectedReport.summary.total_requests }}</el-descriptions-item>
             <el-descriptions-item label="成功率">{{ selectedReport.summary.success_rate }}%</el-descriptions-item>
@@ -882,87 +1000,18 @@ async def create_order(user_id: int, product_id: int, quantity: int):
           </template>
         </el-descriptions>
 
-        <!-- 单测用例明细 (可展开错误详情) -->
-        <template v-if="selectedReport.report_type === 'unit' && selectedReport.details?.length">
+        <!-- 单测 / 数据驱动的用例明细（可展开错误详情） -->
+        <template v-if="['unit', 'data_driven'].includes(selectedReport.report_type) && selectedReport.details?.length">
           <div style="font-weight:600;margin-bottom:8px;font-size:13px">用例执行明细</div>
-          <el-table :data="selectedReport.details" size="small" max-height="320" stripe row-key="case_id">
+          <!-- row-key 必须跨报告全局唯一：数据驱动同报告内多行同 case_id 需带 row_index；
+               反复跑同一批用例时不同报告的 case_id 又会相同，故再前缀 report id，
+               否则 el-table type=expand 会按 row-key 复用展开内容而串页 -->
+          <el-table :data="selectedReport.details" size="small" max-height="560" stripe
+            :row-key="(r) => `${selectedReport.id}_${r.case_id}_${r.row_index ?? ''}`">
+            <!-- 展开明细复用 CaseResultExpand 子组件，与「单测执行」结果表为同一份实现 -->
             <el-table-column type="expand">
               <template #default="{ row }">
-                <div style="padding:10px 24px;font-size:12px">
-                  <div style="margin-bottom:6px;display:flex;align-items:flex-start">
-                    <strong>请求URL：</strong><code style="flex:1;word-break:break-all;margin-right:8px;font-size:12px">{{ row.url }}</code>
-                    <el-button size="small" text @click="copyCurlCommand(row)" style="flex-shrink:0;font-size:11px;padding:0 4px;height:20px">复制</el-button>
-                  </div>
-                  <div v-if="row.assertions?.length" style="margin-bottom:8px">
-                    <div style="font-weight:500;font-size:12px;color:#555;margin-bottom:5px">断言结果</div>
-                    <div class="assertion-list">
-                      <div v-for="(a, i) in row.assertions" :key="i"
-                           class="assertion-row" :class="a.passed ? 'ar-pass' : 'ar-fail'">
-                        <div class="ar-main">
-                          <!-- 状态图标 -->
-                          <span class="ar-icon">{{ a.passed ? '✓' : '✗' }}</span>
-                          <!-- 断言类型描述 -->
-                          <span class="ar-desc">
-                            <template v-if="a.type === 'status_code'">状态码</template>
-                            <template v-else-if="a.type === 'json_path'">
-                              <span style="color:#888;font-size:11px">JSON Path</span>
-                              <el-tooltip :content="a.path" placement="top" :show-after="300" :disabled="!a.path || a.path.length < 28">
-                                <code class="ar-path">{{ a.path }}</code>
-                              </el-tooltip>
-                              <span class="ar-op">{{ matchTypeLabel(a.match_type || 'equals') }}</span>
-                            </template>
-                            <template v-else-if="a.type === 'response_time'">响应时间</template>
-                            <template v-else>{{ a.type }}</template>
-                          </span>
-                          <!-- 期望值 -->
-                          <span v-if="a.type === 'response_time'" class="ar-kv">
-                            <span class="ar-kv-label">限制</span><code>≤ {{ a.max_ms }}ms</code>
-                          </span>
-                          <span v-else-if="!['exists','not_exists','not_empty'].includes(a.match_type) && a.expected !== undefined && a.expected !== null" class="ar-kv">
-                            <span class="ar-kv-label">期望</span><code>{{ a.expected }}</code>
-                          </span>
-                          <!-- 箭头 + 实际值 -->
-                          <template v-if="a.type === 'response_time'">
-                            <span class="ar-arrow">→</span>
-                            <span class="ar-kv" :class="a.passed ? 'ar-actual-pass' : 'ar-actual-fail'">
-                              <code>{{ a.actual_ms }}ms</code>
-                            </span>
-                          </template>
-                          <template v-else-if="a.actual !== undefined && a.actual !== null">
-                            <span class="ar-arrow">→</span>
-                            <span class="ar-kv" :class="a.passed ? 'ar-actual-pass' : 'ar-actual-fail'">
-                              <span class="ar-kv-label">实际</span><code>{{ a.actual }}</code>
-                            </span>
-                          </template>
-                        </div>
-                        <!-- 错误详情（第二行） -->
-                        <div v-if="a.error" class="ar-error">{{ a.error }}</div>
-                      </div>
-                    </div>
-                  </div>
-                  <div v-if="row.error && row.status === 'failed'" style="margin-bottom:6px;color:#f56c6c">
-                    <strong>错误：</strong>{{ row.error }}
-                  </div>
-                  <div v-if="row.extracted_vars && Object.keys(row.extracted_vars).length"
-                    style="margin-bottom:6px;background:#f0f9eb;border:1px solid #b7eb8f;border-radius:4px;padding:5px 8px">
-                    <div style="font-size:11px;color:#52c41a;font-weight:600;margin-bottom:3px">变量已提取</div>
-                    <div v-for="(val, name) in row.extracted_vars" :key="name"
-                      style="font-family:monospace;font-size:11px;color:#389e0d">
-                      {{ varRef(name) }} = {{ String(val) }}
-                    </div>
-                  </div>
-                  <div v-if="row.response_preview" style="margin-top:8px">
-                    <div style="display:flex;align-items:center;gap:6px;margin-bottom:5px">
-                      <strong style="font-size:12px;color:#555">响应内容</strong>
-                      <span v-if="isJsonResponse(row.response_preview)"
-                        style="background:#e6f4ff;color:#1677ff;border-radius:3px;padding:0 5px;font-size:11px;line-height:18px">JSON</span>
-                      <span v-else style="background:#f0f0f0;color:#888;border-radius:3px;padding:0 5px;font-size:11px;line-height:18px">Text</span>
-                      <el-button size="small" text style="margin-left:auto;height:18px;font-size:11px;color:#999;padding:0"
-                        @click="copyResponseText(row.response_preview)">复制</el-button>
-                    </div>
-                    <pre class="response-preview-code" v-html="formatResponsePreview(row.response_preview)"></pre>
-                  </div>
-                </div>
+                <case-result-expand :row="row" />
               </template>
             </el-table-column>
             <el-table-column prop="method" label="方法" width="72">
@@ -971,6 +1020,13 @@ async def create_order(user_id: int, product_id: int, quantity: int):
               </template>
             </el-table-column>
             <el-table-column prop="case_name" label="用例" min-width="180" show-overflow-tooltip />
+            <el-table-column v-if="selectedReport.report_type === 'data_driven'" label="数据行" width="80" align="center">
+              <template #default="{ row }">
+                <el-tooltip :content="csvRowText(row)" placement="top" :show-after="200">
+                  <span style="display:inline-block;padding:0 6px;border-radius:9px;background:#ecf5ff;color:#409eff;font-size:11px;font-weight:600;line-height:18px">#{{ row.row_index }}</span>
+                </el-tooltip>
+              </template>
+            </el-table-column>
             <el-table-column prop="status_code" label="状态码" width="80" />
             <el-table-column prop="duration_ms" label="耗时(ms)" width="90" />
             <el-table-column prop="status" label="结果" width="80">
@@ -1013,11 +1069,169 @@ async def create_order(user_id: int, product_id: int, quantity: int):
       </template>
     </el-dialog>
 
+    <!-- CSV 数据驱动：数据源（临时上传 / 已入库数据集）+ 行间隔 + 首尾空格保留 -->
+    <el-dialog v-model="dataDrivenDialogVisible" title="CSV 数据驱动执行" width="560px">
+      <div v-if="dataDrivenCase" style="margin-bottom:10px;font-size:13px;color:#606266">
+        用例：<el-tag :type="methodColor(dataDrivenCase.method)" size="small">{{ dataDrivenCase.method }}</el-tag>
+        <span style="margin-left:6px">{{ dataDrivenCase.name }}</span>
+      </div>
+      <el-alert v-if="dataDrivenForm.source === 'upload'" type="info" :closable="false" show-icon
+        style="margin-bottom:12px">
+        <template #title>
+          <span style="font-size:12px;font-weight:normal;line-height:1.6">
+            怎么用：先编辑本用例，在 path / params / headers / body 里埋 <code>{{ csvVarHint }}</code> 占位符，
+            比如 path 写 <code>{{ csvPathExample }}</code>；CSV 首行的列名（如 <code>uid</code>）要和占位符对应，
+            每数据行替换并执行一次
+          </span>
+        </template>
+      </el-alert>
+      <el-form label-width="86px" size="small">
+        <el-form-item label="数据源">
+          <el-radio-group v-model="dataDrivenForm.source">
+            <el-radio-button value="upload">上传 CSV</el-radio-button>
+            <el-radio-button value="dataset">已存数据集</el-radio-button>
+          </el-radio-group>
+          <el-button v-if="dataDrivenForm.source === 'dataset'" link type="primary" size="small"
+            style="margin-left:10px" @click="openDatasetMgmt">管理数据集</el-button>
+        </el-form-item>
+      </el-form>
+
+      <el-upload v-if="dataDrivenForm.source === 'upload'" v-model:file-list="dataDrivenFiles"
+        :auto-upload="false" :limit="1" accept=".csv" drag style="margin-bottom:10px">
+        <el-icon class="el-icon--upload"><Upload /></el-icon>
+        <div class="el-upload__text">把 CSV 拖到此处，或<em>点击选择</em></div>
+        <template #tip>
+          <div style="font-size:12px;color:#909399;line-height:1.7;margin-top:6px">
+            所有行共用一个连接、前置登录只跑一次
+            <div>列名带后缀可转型：<code style="font-family:monospace">{{ csvTypeHint }}</code>，
+              不写后缀一律按文本发出（和旧 CSV 完全一致）</div>
+            <div>file 列每行能带不同文件，单元格写：<code style="font-family:monospace">{{ csvFileHint }}</code></div>
+          </div>
+        </template>
+      </el-upload>
+
+      <!-- 已入库数据集：定时任务与测试计划用的就是这份，选它等于“和 CI 跑同一批数据” -->
+      <template v-else>
+        <div style="display:flex;gap:8px;margin-bottom:8px">
+          <el-select v-model="dataDrivenForm.dataset_id" filterable placeholder="选择一个已入库的数据集"
+            :loading="datasetsLoading" style="flex:1">
+            <el-option v-for="d in datasets" :key="d.id" :label="d.name" :value="d.id">
+              <span style="float:left">{{ d.name }}</span>
+              <span style="float:right;color:#909399;font-size:12px">{{ d.row_count }} 行 · {{ (d.columns || []).length }} 列</span>
+            </el-option>
+          </el-select>
+          <el-button :icon="Refresh" @click="loadDatasets" />
+        </div>
+        <div v-if="selectedDataset" style="font-size:12px;color:#606266;line-height:1.8">
+          <div>列名：<code style="font-family:monospace">{{ colLabels(selectedDataset.columns, selectedDataset.types) || '—' }}</code></div>
+          <div v-if="selectedDataset.row_count !== selectedDataset.source_rows" style="color:#e6a23c">
+            入库时只保留了 {{ selectedDataset.row_count }} 行（源文件 {{ selectedDataset.source_rows }} 行）
+          </div>
+          <div v-else>共 {{ selectedDataset.row_count }} 行，来自 {{ selectedDataset.source_file || '—' }}</div>
+        </div>
+        <div v-else-if="dataDrivenForm.dataset_id" style="font-size:12px;color:#e6a23c">
+          所选数据集不在当前列表里，可能已被别的用例引用着删不掉，执行时会报“不存在”
+        </div>
+        <div v-else-if="!datasets.length" style="font-size:12px;color:#909399;line-height:1.7">
+          还没有可复用的数据集。用“上传 CSV”并勾选“存为数据集”，入库后这里就能选到，
+          测试计划步骤与定时任务也能引用同一份数据。
+        </div>
+      </template>
+
+      <el-form label-width="86px" size="small">
+        <el-form-item v-if="dataDrivenForm.source === 'upload'" label="存为数据集">
+          <el-checkbox v-model="dataDrivenForm.save_as_dataset">把本次 CSV 存入数据集库</el-checkbox>
+          <el-checkbox v-model="dataDrivenForm.set_default" :disabled="!dataDrivenForm.save_as_dataset">
+            设为本用例默认数据集
+          </el-checkbox>
+          <div style="font-size:12px;color:#909399;line-height:1.6">
+            存入后不依赖上传文件，定时任务 / CI 触发计划时才能跑到这份数据；默认数据集还允许计划步骤不绑数据直接继承
+          </div>
+        </el-form-item>
+        <el-form-item v-else-if="dataDrivenCase && dataDrivenForm.dataset_id" label="默认数据集">
+          <el-checkbox v-model="dataDrivenForm.set_default">把所选数据集设为本用例默认</el-checkbox>
+        </el-form-item>
+        <el-form-item label="行间隔">
+          <el-input-number v-model="dataDrivenForm.delay_ms" :min="0" :max="5000" :step="100"
+            controls-position="right" style="width:140px" />
+          <span style="margin-left:8px;font-size:12px;color:#909399">ms，接口有频控时再用，0 = 不等待</span>
+        </el-form-item>
+        <el-form-item label="保留空格">
+          <el-switch v-model="dataDrivenForm.keep_spaces" :disabled="dataDrivenForm.source === 'dataset'" />
+          <span style="margin-left:8px;font-size:12px;color:#909399">
+            {{ dataDrivenForm.source === 'dataset'
+              ? '已入库的行在上传时就定好了，要改重新上传一份'
+              : '测 “ admin” 这类首尾空格边界值时打开' }}
+          </span>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dataDrivenDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="dataDrivenSubmitting || executing"
+          :disabled="!dataDrivenReady" @click="submitDataDriven">
+          开始执行
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 数据集管理：看列名与预览行、删掉没人用的（被引用时后端会拦住并列出去处） -->
+    <el-dialog v-model="datasetMgmtVisible" title="数据集管理" width="820px" destroy-on-close>
+      <div style="margin-bottom:10px;display:flex;align-items:center;gap:10px">
+        <span style="font-size:12px;color:#909399">
+          数据集只存解析后的行，不存原始文件；行数和体积超上限时只保留前若干行
+        </span>
+        <el-button size="small" :icon="Refresh" @click="loadDatasets" style="margin-left:auto">刷新</el-button>
+      </div>
+      <el-table :data="datasets" size="small" stripe max-height="360" v-loading="datasetsLoading"
+        empty-text="暂无数据集，在数据驱动弹窗里勾选“存为数据集”即可入库">
+        <el-table-column prop="name" label="名称" min-width="150" show-overflow-tooltip />
+        <el-table-column label="列" width="70" align="center">
+          <template #default="{ row }">{{ (row.columns || []).length }}</template>
+        </el-table-column>
+        <el-table-column label="行数" width="92" align="center">
+          <template #default="{ row }">
+            <el-tooltip v-if="row.oversize || row.truncated" placement="top"
+              :content="`源数据 ${row.source_rows} 行，超出上限仅保留 ${row.row_count} 行`">
+              <span style="color:#e6a23c">{{ row.row_count }} ⚠</span>
+            </el-tooltip>
+            <span v-else>{{ row.row_count }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="source_file" label="来源文件" min-width="140" show-overflow-tooltip />
+        <el-table-column label="列名" min-width="180" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span style="font-family:monospace;font-size:12px">{{ colLabels(row.columns, row.types) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="created_by" label="创建人" width="90" show-overflow-tooltip />
+        <el-table-column label="操作" width="118" align="center">
+          <template #default="{ row }">
+            <el-button size="small" text type="primary" @click="previewDataset(row)">预览</el-button>
+            <el-button size="small" text type="danger" @click="removeDataset(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div v-if="datasetPreview" style="margin-top:12px;border-top:1px solid #eee;padding-top:10px">
+        <div style="font-size:12px;color:#606266;margin-bottom:6px">
+          <strong>{{ datasetPreview.name }}</strong> · {{ datasetPreview.hint }}
+          <el-button link type="primary" size="small" style="float:right" @click="datasetPreview = null">收起</el-button>
+        </div>
+        <el-table :data="datasetPreview.preview || []" size="small" max-height="220">
+          <el-table-column v-for="col in (datasetPreview.columns || [])" :key="col" :prop="col"
+            :label="colLabel(col, datasetPreview.types)" min-width="110" show-overflow-tooltip
+            :formatter="previewCell" />
+        </el-table>
+        <div v-if="!(datasetPreview.preview || []).length" style="font-size:12px;color:#909399">没有可预览的行</div>
+      </div>
+    </el-dialog>
+
     <!-- 新建/编辑用例（已抽离为独立组件） -->
     <CaseFormDialog
       v-model="caseDialogVisible"
       :editing-case="editingCase"
       :project-id="currentProject?.id"
+      :workspace-id="wsStore.currentId"
       :fn-list="builtinFnList"
       :module-list="existingModules"
       @saved="onCaseSaved"
@@ -1078,20 +1292,24 @@ async def create_order(user_id: int, product_id: int, quantity: int):
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Edit, Delete, MagicStick, VideoPlay, Refresh, Loading, View, Document, DocumentAdd, WarningFilled, Warning, SuccessFilled, ArrowRight, Upload, List, More } from '@element-plus/icons-vue'
+import { Plus, Edit, Delete, MagicStick, VideoPlay, Refresh, Loading, View, Document, DocumentAdd, WarningFilled, Warning, SuccessFilled, CircleCloseFilled, ArrowRight, Upload, List, More, CopyDocument } from '@element-plus/icons-vue'
 import { apiTestApi, scriptApi, gvarApi, downloadPdf } from '../api'
+import { useRouter } from 'vue-router'
 import { marked } from 'marked'
 import ScriptDialog from './ApiTest/ScriptDialog.vue'
 import CodeAnalyzeDialog from './ApiTest/CodeAnalyzeDialog.vue'
 import CaseFormDialog from './ApiTest/CaseFormDialog.vue'
+import CaseResultExpand from './ApiTest/CaseResultExpand.vue'
+import { setupStatusText } from './ApiTest/resultFormat'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useAuthStore } from '../stores/auth'
 import { useWebSocket } from '../composables/useWebSocket'
 import WorkspaceRequired from '../components/WorkspaceRequired.vue'
 
 const wsStore = useWorkspaceStore()
+const router = useRouter()
 const auth = useAuthStore()
 
 // ── 项目 ──
@@ -1135,9 +1353,21 @@ const formatBodyPreview = (c) => {
     return raw.length > 200 ? raw.slice(0, 200) + '…' : raw
   }
   if (c.body) {
+    if (c.body_type === 'multipart') return formatMultipartPreview(c.body)
     try { return JSON.stringify(c.body, null, 2) } catch { return String(c.body) }
   }
   return ''
+}
+
+// multipart 的 {__file__:"att:n"} 对人不友好，转成“📎 文件参数”可读标签
+const formatMultipartPreview = (body) => {
+  const lines = Object.entries(body || {}).map(([k, v]) => {
+    if (v && typeof v === 'object' && typeof v.__file__ === 'string') {
+      return `${k}: 📎 文件参数 ${v.__file__}`
+    }
+    return `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`
+  })
+  return lines.join('\n') || '(无字段)'
 }
 
 const casesGrouped = computed(() => {
@@ -1209,6 +1439,41 @@ const genCodeLang = ref('python')
 const generating = ref(false)
 const genProgress = ref(0)
 const genStage = ref('')
+const genError = ref(false)   // 结束后要不要把面板留着当错误提示（成功就不留了）
+
+// ── 生成方法论技能（后端 skills/<技能>/metadata.yaml，注入接口用例生成提示词）──
+const genSkillList = ref([])
+const savingGenSkill = ref('')
+const GEN_STAGE_TEXT = {
+  api_scope: '接口分组',
+  api_scene_planning: '场景规划',
+  api_case_design: '用例与断言设计',
+}
+const genStageText = (stage) => GEN_STAGE_TEXT[stage] || stage
+
+const loadGenSkills = async () => {
+  try {
+    const res = await apiTestApi.generationSkills()
+    genSkillList.value = res.skills || []
+  } catch (e) {
+    // 拉不到就不显示技能条，不影响正常生成
+    genSkillList.value = []
+  }
+}
+
+const toggleGenSkill = async (g, val) => {
+  if (!g) return
+  savingGenSkill.value = g.name
+  try {
+    const res = await apiTestApi.setGenerationSkill(g.name, val)
+    genSkillList.value = res.skills || []
+    ElMessage.success(res.message || '已更新技能启用状态')
+  } catch (e) {
+    ElMessage.error('更新失败：' + (e?.response?.data?.detail || e?.message || ''))
+  } finally {
+    savingGenSkill.value = ''
+  }
+}
 
 // ── 代码可行性分析 ──
 const codeAnalyzeVisible   = ref(false)
@@ -1297,6 +1562,83 @@ const genStepDefs = [
   { label: '完成',     start: 99, end: 100 },
 ]
 
+// ── 生成任务的「接着看」──────────────────────────────────────
+// 路由切换会把本页卸载（没 keep-alive），useWebSocket 的 onUnmounted 顺手把 WS 关了，
+// 而 ws_manager 对没连接的目标是直接丢消息的。任务本身在后端 BackgroundTasks 里照跑，
+// 所以回到项目时要按服务端状态把进度与结果接回来，而不是让人以为中断了。
+const GEN_POLL_MS = 2000
+let _genPollTimer = null
+
+const stopGenPoll = () => {
+  if (_genPollTimer) { clearInterval(_genPollTimer); _genPollTimer = null }
+}
+
+// WS 和轮询两条路都可能先收到完成，收拢到一个幂等出口。
+// notify=false 是给「回到页面补看结果」用的：每选一次项目就弹一条 toast 太噪。
+const finishGenTask = (status, s = {}, notify = true) => {
+  stopGenPoll()
+  generating.value = false
+  const count = s.count || 0
+  if (status === 'failed' || count === 0) {
+    // 失败必须留在屏幕上：一闪而过的 toast 等于没提示，用户只会以为点了没反应。
+    // 进度条和步骤条一并撤掉：一堆绿色对勾配一句「生成失败」比不显示更误导。
+    genError.value = true
+    genStage.value = s.error || '生成失败，未生成用例，请检查大模型配置后重试'
+    if (notify) ElMessage.error(genStage.value)
+    return
+  }
+  // 跑完就不再留进度面板：用例表已经刷出来了，再挂一整屏绿色步骤条只是占地方
+  genError.value = false
+  genProgress.value = 0
+  genStage.value = ''
+  genDialogVisible.value = false
+  loadCases()
+  if (notify) ElMessage.success(`生成完成，共 ${count} 条用例`)
+}
+
+const startGenPoll = (pid) => {
+  stopGenPoll()
+  _genPollTimer = setInterval(async () => {
+    if (currentProject.value?.id !== pid) return stopGenPoll()   // 换了项目就别再刷
+    let s
+    try { s = await apiTestApi.genStatus(pid) } catch { return }
+    const st = s?.status || 'idle'
+    if (st === 'running') {
+      genError.value = false
+      genProgress.value = s.percent || 0
+      genStage.value = s.stage || '生成中'
+    } else if (st === 'done' || st === 'failed') {
+      finishGenTask(st, s)
+    } else {
+      // 后端重启过：任务跟进程一起没了，状态也查不到，不能一直转圈
+      stopGenPoll()
+      generating.value = false
+      genError.value = false
+      genProgress.value = 0
+      genStage.value = ''
+    }
+  }, GEN_POLL_MS)
+}
+
+const resumeGenTask = async (pid) => {
+  stopGenPoll()
+  if (!pid) return
+  let s
+  try { s = await apiTestApi.genStatus(pid) } catch { return }
+  const st = s?.status || 'idle'
+  if (st === 'running') {
+    generating.value = true
+    genProgress.value = s.percent || 0
+    genStage.value = s.stage || '生成中'
+    startGenPoll(pid)
+  } else if (st === 'done' || st === 'failed') {
+    // 补看结果不弹 toast：这路是选项目时触发的，每次切项目都弹一条太噪
+    finishGenTask(st, s, false)
+  }
+}
+
+onBeforeUnmount(stopGenPoll)
+
 // ── 单测执行 ──
 const executing = ref(false)
 const selectedEnv = ref('')  // 执行时选择的环境名，空=使用项目默认 Base URL
@@ -1322,8 +1664,141 @@ const handleImportFile = async (file) => {
   return false  // 阻止 el-upload 自动上传
 }
 
-const handleDataDrivenFile = async (file, caseRow) => {
-  if (!currentProject.value) return false
+// CSV 数据驱动：数据源可以是临时候选文件，也可以是已入库的数据集
+const dataDrivenDialogVisible = ref(false)
+const dataDrivenCase = ref(null)
+const dataDrivenFiles = ref([])
+const dataDrivenForm = reactive({
+  source: 'upload', dataset_id: null, delay_ms: 0, keep_spaces: false,
+  save_as_dataset: false, set_default: false,
+})
+const dataDrivenSubmitting = ref(false)
+const datasets = ref([])
+const datasetsLoading = ref(false)
+const datasetMgmtVisible = ref(false)
+const datasetPreview = ref(null)
+
+// 模板里不能直接写嵌套的 {{ }}，会被编译器提前截断，所以放到脚本里当常量
+const csvVarHint = '{{var:列名}}'
+const csvPathExample = '/api/user/{{var:uid}}'
+const csvTypeHint = 'uid:int · price:float · flag:bool · cfg:json · code:str · v:null · doc:file'
+const csvFileHint = "3 · att:3:a.pdf · gen:2m · {{file_of_size('2m')}}"
+
+// 显示列名时带上类型后缀：那才是用户真写进 CSV 表头的样子，只显裸名会让人以为后缀没生效
+const colLabel = (name, types) => {
+  const t = (types || {})[name]
+  return t ? `${name}:${t}` : name
+}
+const colLabels = (cols, types) => (cols || []).map(c => colLabel(c, types)).join('、')
+
+// json 列解出来是真实对象，直接渲染会成了 [object Object]
+const cellText = (v) => {
+  if (v === null || v === undefined) return ''
+  if (typeof v === 'object') return JSON.stringify(v)
+  return String(v)
+}
+const previewCell = (_row, _col, val) => cellText(val)
+
+const selectedDataset = computed(
+  () => datasets.value.find(d => d.id === dataDrivenForm.dataset_id) || null)
+const dataDrivenReady = computed(() => dataDrivenForm.source === 'upload'
+  ? dataDrivenFiles.value.length > 0
+  : !!dataDrivenForm.dataset_id)
+
+const loadDatasets = async () => {
+  if (!currentProject.value) return
+  datasetsLoading.value = true
+  try {
+    // 只按空间过滤：数据集的价值就在跨项目复用，卡在本项目会逼人重复上传同一份用户表
+    datasets.value = await apiTestApi.listDatasets(null, wsStore.currentId) || []
+  } catch {
+    datasets.value = []
+  } finally {
+    datasetsLoading.value = false
+  }
+}
+
+const openDatasetMgmt = () => {
+  datasetPreview.value = null
+  datasetMgmtVisible.value = true
+  loadDatasets()
+}
+
+const previewDataset = async (row) => {
+  try {
+    datasetPreview.value = await apiTestApi.getDataset(row.id, 20)
+  } catch (e) {
+    ElMessage.error('读取预览失败：' + (e?.response?.data?.detail || e?.message || ''))
+  }
+}
+
+const removeDataset = async (row) => {
+  try {
+    await ElMessageBox.confirm(
+      `删除数据集「${row.name}」（${row.row_count} 行）？已生成的报告不受影响，但引用它的用例和计划步骤会跑不到数据。`,
+      '删除数据集', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch { return }
+  try {
+    await apiTestApi.deleteDataset(row.id)
+    ElMessage.success('已删除')
+    if (dataDrivenForm.dataset_id === row.id) dataDrivenForm.dataset_id = null
+    if (datasetPreview.value?.id === row.id) datasetPreview.value = null
+    loadDatasets()
+  } catch (e) {
+    // 被引用时后端会 409 并列出去处，那句提示比“删除失败”有用得多
+    ElMessage.warning(e?.response?.status === 409
+      ? e.response.data.detail
+      : '删除失败：' + (e?.response?.data?.detail || e?.message || ''))
+  }
+}
+
+const openDataDrivenDialog = (row) => {
+  if (!currentProject.value) return
+  dataDrivenCase.value = row
+  dataDrivenFiles.value = []
+  // 用例已绑默认数据集时直接预选，不然用户根本看不出来不传文件也能跑
+  dataDrivenForm.source = row.dataset_id ? 'dataset' : 'upload'
+  dataDrivenForm.dataset_id = row.dataset_id || null
+  dataDrivenForm.save_as_dataset = false
+  dataDrivenForm.set_default = false
+  dataDrivenForm.delay_ms = 0
+  dataDrivenForm.keep_spaces = false
+  datasetPreview.value = null
+  dataDrivenDialogVisible.value = true
+  loadDatasets()
+}
+
+// 转为 Mock：把当前用例的接口定义存入 sessionStorage，跳到 Mock 页自动打开 AI 生成对话框（kind=case）
+const goMockFromCase = (row) => {
+  if (!row) return
+  const ctx = {
+    method: row.method,
+    path: row.path,
+    name: row.name,
+    description: row.description || '',
+    project_id: currentProject.value?.id || row.project_id || null,
+    base_url: currentProject.value?.base_url || '',
+  }
+  try {
+    sessionStorage.setItem('mock_from_case', JSON.stringify(ctx))
+  } catch (e) { /* 存不下也只能放弃跳转 */ }
+  router.push('/mock')
+}
+
+const submitDataDriven = async () => {
+  // :auto-upload="false" 时 el-upload 给的是包装对象，真实 File 在 .raw
+  const rawFile = dataDrivenFiles.value[0]?.raw
+  if (!currentProject.value || !dataDrivenCase.value) return
+  if (dataDrivenForm.source === 'upload' && !rawFile) {
+    ElMessage.warning('请先选择 CSV 文件')
+    return
+  }
+  if (dataDrivenForm.source === 'dataset' && !dataDrivenForm.dataset_id) {
+    ElMessage.warning('请选择一个已入库的数据集')
+    return
+  }
+  dataDrivenSubmitting.value = true
   executing.value = true
   execProgress.value = 0
   execResults.value = []
@@ -1332,25 +1807,68 @@ const handleDataDrivenFile = async (file, caseRow) => {
   const ok = await connectWs(`api_exec_${currentProject.value.id}`)
   if (!ok) {
     executing.value = false
+    dataDrivenSubmitting.value = false
     ElMessage.error('WebSocket 连接失败，无法接收执行进度')
-    return false
+    return
   }
   try {
     const formData = new FormData()
-    formData.append('file', file)
-    await apiTestApi.dataDrivenExecute(currentProject.value.id, caseRow.id, formData)
-    ElMessage.success('数据驱动执行已启动，请查看执行结果')
+    let runDatasetId = dataDrivenForm.dataset_id
+    if (dataDrivenForm.source === 'dataset') {
+      formData.append('dataset_id', runDatasetId)
+    } else if (dataDrivenForm.save_as_dataset) {
+      // 先入库再按 dataset_id 跑：保证“存下来的行”和“跑出去的行”是同一份，
+      // 不会出现报告写着用了数据集、实际用的是内存里另一份流
+      const ds = await apiTestApi.uploadDataset(rawFile, {
+        projectId: currentProject.value.id, keepSpaces: dataDrivenForm.keep_spaces,
+      })
+      runDatasetId = ds?.id
+      formData.append('dataset_id', runDatasetId)
+      // 后缀写错不会报错执行，只会默默按文本发出去，所以入库后马上把转型失败的格子顶出来
+      if (ds?.cast_error_total) {
+        const sample = (ds.cast_errors || []).slice(0, 3)
+          .map(e => `第${e.row}行 ${e.column}：${e.reason}`).join('；')
+        ElMessage.warning({
+          message: `${ds.cast_error_total} 个单元格按类型后缀转型失败，已保留原文本发出。` +
+            (sample ? ` ${sample}` : '') + (ds.cast_error_total > 3 ? ' …' : ''),
+          duration: 8000,
+        })
+      }
+    } else {
+      formData.append('file', rawFile)
+    }
+    formData.append('delay_ms', dataDrivenForm.delay_ms || 0)
+    formData.append('keep_spaces', dataDrivenForm.keep_spaces ? 'true' : 'false')
+    const res = await apiTestApi.dataDrivenExecute(currentProject.value.id, dataDrivenCase.value.id, formData)
+    // 后端会带回行数、截断、列名规范化提示，不能只写死一句「已启动」
+    ElMessage.success(res?.message || '数据驱动执行已启动，请查看执行结果')
+    dataDrivenDialogVisible.value = false
+    if (runDatasetId && dataDrivenForm.set_default) {
+      try {
+        await apiTestApi.updateCase(dataDrivenCase.value.id, { dataset_id: runDatasetId })
+        // 就地同步行数据，否则重开弹窗还是旧值，得等一轮列表重拉才对上
+        dataDrivenCase.value.dataset_id = runDatasetId
+        ElMessage.success('已设为本用例默认数据集')
+      } catch (e) {
+        ElMessage.warning('执行已启动，但默认数据集没绑上：' + (e?.response?.data?.detail || e?.message || ''))
+      }
+    }
+    loadDatasets()
   } catch (e) {
     executing.value = false
     disconnectWs()
     ElMessage.error('启动失败：' + (e?.response?.data?.detail || e?.message || ''))
+  } finally {
+    dataDrivenSubmitting.value = false
   }
-  return false
 }
+
 const execProgress = ref(0)
 const execStage = ref('')
 const lastExecStatus = ref('')
 const execResults = ref([])
+// 只有数据驱动的结果才带 row_index，非数据驱动时不占一列
+const hasCsvRows = computed(() => execResults.value.some(r => r.row_index))
 const execSummary = reactive({ passed: 0, failed: 0, pass_rate: 0 })
 
 // ── 压测 ──
@@ -1427,27 +1945,21 @@ const handleWsMsg = (data) => {
     genProgress.value = data.percent || 0
     genStage.value = data.stage || ''
   } else if (data.type === 'api_gen_done') {
-    generating.value = false
-    genProgress.value = 100
-    if (data.count === 0) {
-      genStage.value = data.error || '生成失败，未生成用例，请检查大模型配置后重试'
-    } else {
-      genStage.value = `生成完成，共 ${data.count} 条用例`
-      genDialogVisible.value = false
-      loadCases()
-    }
     disconnectWs()
+    // 统一走 finishGenTask：轮询也可能先一步收到完成，两处各写一套必对不上
+    finishGenTask('done', { count: data.count, error: data.error })
   } else if (data.type === 'api_gen_error') {
-    generating.value = false
-    ElMessage.error('生成失败：' + data.message)
     disconnectWs()
+    finishGenTask('failed', { error: data.message })
   } else if (data.type === 'api_exec_progress') {
     execProgress.value = data.progress || 0
     execStage.value = `${data.current}/${data.total} ${data.case_name}`
     lastExecStatus.value = data.status
   } else if (data.type === 'setup') {
-    // 前置用例进度
-    execStage.value = `[前置] ${data.label} ${data.status === 'running' ? '执行中...' : data.status === 'passed' ? '✓' : '✗'}`
+    // 前置用例进度；owner 非空 = 用例级前置，标出它属于哪条主用例，
+    // 否则一批里每条用例都刷“[前置] 登录 ✓”看不出是为谁跑的
+    const owner = data.owner ? `·${data.owner}` : ''
+    execStage.value = `[前置${owner}] ${data.label} ${data.status === 'running' ? '执行中...' : data.status === 'passed' ? '✓' : '✗'}`
   } else if (data.type === 'retry') {
     // 鉴权失败自动重试提示
     execStage.value = `[重试] ${data.case_name}：${data.reason}`
@@ -1491,6 +2003,10 @@ const selectProject = async (p) => {
   selectedUnitCases.value = []
   selectedLoadCases.value = []
   if (activeTab.value === 'reports') loadReports()
+  // 切走再切回来：生成可能还在后端跑，把进度接回来（上一项目的残留状态先清掉）
+  genStage.value = ''
+  genError.value = false
+  resumeGenTask(p.id)
 }
 
 const showProjectDialog = async (p) => {
@@ -1598,6 +2114,13 @@ const deleteProject = async (p) => {
 }
 
 // ── 用例操作 ──
+// setupStatusText 已移至 ApiTest/resultFormat.js，与 CaseResultExpand 共用同一份
+const setupAllOk = (list) => (list || []).every(s => s.status === 'passed' || s.status === 'skipped')
+
+const setupTipText = (list) => (list || [])
+  .map(s => `${setupStatusText(s.status)}：${s.label}${s.error ? `（${s.error}）` : ''}`)
+  .join('\n')
+
 const loadCases = async () => {
   if (!currentProject.value) return
   refreshing.value = true
@@ -1606,6 +2129,19 @@ const loadCases = async () => {
   } finally {
     refreshing.value = false
   }
+}
+
+// 刷新：重拉用例列表，顺手把「生成完成」这种已经结束的过程态收掉。
+// 进度面板只在生成中才有意义，跑完还挂在列表上方会白占半屏视线，
+// 而用户点刷新想看的恰恰是用例表本身。生成中不能清：面板是靠
+// generating 撑着的，清了进度会倒退成 0%，等于把实时监控打残。
+const refreshCases = async () => {
+  await loadCases()
+  if (generating.value) return
+  stopGenPoll()
+  genProgress.value = 0
+  genStage.value = ''
+  genError.value = false
 }
 
 const toAssertionRows = (assertions) => {
@@ -1666,6 +2202,14 @@ const showCaseDialog = (c) => {
   loadBuiltinFns()
 }
 
+// 复制：把整条用例去掉 id 后交给同一个弹窗，弹窗凭 id 为空走新建分支，
+// 所以不会反过来覆盖掉原用例；前置/断言/变量提取等配置一并带过来
+const duplicateCase = (row) => {
+  editingCase.value = { ...row, id: null, name: `${row.name} 副本` }
+  caseDialogVisible.value = true
+  loadBuiltinFns()
+}
+
 // 每种 body 类型独立保存草稿，切换时不丢数据
 const _bodyDraft = { json: '', raw: '', form: [] }
 
@@ -1694,7 +2238,6 @@ const addAssertionRow = () => caseForm.assertionRows.push({ type: 'status_code',
 const removeAssertionRow = (i) => caseForm.assertionRows.splice(i, 1)
 const addVarExtractRow = () => caseForm.varExtractsRows.push({ name: '', path: '', scope: 'local' })
 const removeVarExtractRow = (i) => caseForm.varExtractsRows.splice(i, 1)
-const varRef = (name) => `{{var:${name}}}`
 
 // ── 全局变量池 ──
 const gvarDialogVisible = ref(false)
@@ -1791,11 +2334,6 @@ const onMatchTypeChange = (row) => {
     row.expected = ''
   }
 }
-const matchTypeLabel = (mt) => {
-  const map = { equals: '等于', contains: '包含', exists: '存在', not_exists: '不存在', not_empty: '非空', type: '类型是', regex: '正则' }
-  return map[mt] || mt
-}
-
 const saveCase = async () => {
   if (!caseForm.name) return ElMessage.warning('用例名称必填')
   let body = null, body_raw = ''
@@ -1914,6 +2452,7 @@ const showGenDialog = () => {
   genCode.value = ''
   genCurl.value = ''
   genDialogVisible.value = true
+  loadGenSkills()
 }
 
 const startGenerate = async () => {
@@ -1926,6 +2465,7 @@ const startGenerate = async () => {
 
   generating.value = true
   genProgress.value = 0
+  genError.value = false
   genStage.value = '准备生成...'
   const wsGenId = `api_gen_${currentProject.value.id}`
   // 先等 WebSocket 握手完成再发生成请求，避免结果消息早于连接建立而丢失
@@ -1947,10 +2487,17 @@ const startGenerate = async () => {
     }
     genDialogVisible.value = false
   } catch (e) {
+    const detail = e?.response?.data?.detail
+    if (e?.response?.status === 409) {
+      // 后端拒了重复提交：把界面接回正在跑的那个任务，而不是让人以为点了没反应
+      disconnectWs()
+      ElMessage.warning(detail || '已有生成任务在进行中')
+      resumeGenTask(currentProject.value.id)
+      return
+    }
     generating.value = false
     disconnectWs()
-    const msg = e?.response?.data?.detail || e?.message || '启动失败'
-    ElMessage.error('启动生成失败：' + msg)
+    ElMessage.error('启动生成失败：' + (detail || e?.message || '启动失败'))
   }
 }
 
@@ -2107,6 +2654,31 @@ const passRateColor = (r) => {
   return rate >= 0.9 ? 'color:#67c23a' : rate >= 0.6 ? 'color:#e6a23c' : 'color:#f56c6c'
 }
 
+// 报告类型三态：单测 / 压测 / 数据驱动（旧实现把 data_driven 错标成压力测试）
+const REPORT_TYPE_META = {
+  unit: { short: '单测', label: '接口单测', tag: 'primary' },
+  load: { short: '压测', label: '压力测试', tag: 'warning' },
+  data_driven: { short: '数据驱动', label: '数据驱动执行', tag: 'success' },
+}
+const reportTypeShort = (t) => REPORT_TYPE_META[t]?.short || t || '—'
+const reportTypeLabel = (t) => REPORT_TYPE_META[t]?.label || t || '—'
+const reportTypeTag = (t) => REPORT_TYPE_META[t]?.tag || 'info'
+
+// 断言类型中文标签（新增 header / response_size 后不能再在三元里堆）
+const ASSERT_TYPE_LABEL = {
+  status_code: '状态码', json_path: 'JSON Path', response_time: '响应时间',
+  header: '响应头', response_size: '响应体大小',
+}
+const assertTypeLabel = (a) => ASSERT_TYPE_LABEL[a?.type] || a?.type || '—'
+
+// 数据驱动每条结果都带 _csv_row，tooltip 回显这行结果是哪组数据跑出来的
+const csvRowText = (row) => {
+  const data = row?._csv_row
+  if (!data) return '—'
+  const pairs = Object.entries(data).map(([k, v]) => `${k}=${cellText(v)}`)
+  return pairs.length ? pairs.join('   ') : '(空数据行)'
+}
+
 const formatTime = (iso) => {
   if (!iso) return ''
   // 后端存 UTC，加 Z 让浏览器当 UTC 解析后转本地时间
@@ -2115,59 +2687,7 @@ const formatTime = (iso) => {
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
-const isJsonResponse = (text) => {
-  if (!text) return false
-  const t = text.trim()
-  return (t.startsWith('{') || t.startsWith('['))
-}
-
-const formatResponsePreview = (text) => {
-  if (!text) return ''
-  const escape = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  let source = text
-  if (isJsonResponse(text)) {
-    try { source = JSON.stringify(JSON.parse(text), null, 2) } catch { /* keep original */ }
-  }
-  return escape(source).replace(
-    /("(?:\\u[\da-fA-F]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g,
-    (m) => {
-      if (/^"/.test(m)) {
-        return /:$/.test(m)
-          ? `<span class="rp-key">${m}</span>`
-          : `<span class="rp-str">${m}</span>`
-      }
-      if (/true|false/.test(m)) return `<span class="rp-bool">${m}</span>`
-      if (/null/.test(m)) return `<span class="rp-null">${m}</span>`
-      return `<span class="rp-num">${m}</span>`
-    }
-  )
-}
-
-const copyResponseText = (text) => {
-  navigator.clipboard.writeText(text).then(() => ElMessage.success('已复制')).catch(() => ElMessage.error('复制失败'))
-}
-
-const copyCurlCommand = (row) => {
-  let parts = [`curl -X ${row.method || 'GET'}`]
-  // URL 用双引号包裹，避免 shell 特殊字符问题
-  const url = (row.url || '').replace(/"/g, '\\"')
-  parts.push(`"${url}"`)
-  // POST/PUT/PATCH 有 body 时追加请求体
-  const hasBody = ['POST', 'PUT', 'PATCH'].includes(row.method) && row.body
-  if (hasBody) {
-    const bodyData = typeof row.body === 'string' ? row.body : row.body
-    const bodyObj = typeof bodyData === 'string' ? (() => { try { return JSON.parse(bodyData) } catch { return null } })() : bodyData
-    if (bodyObj && (typeof bodyObj === 'object' ? Object.keys(bodyObj).length > 0 : true)) {
-      parts.push('-H "Content-Type: application/json"')
-      const bodyStr = JSON.stringify(bodyObj)
-      // 单引号包裹 body，内部单引号转义
-      const escaped = bodyStr.replace(/'/g, "'\\''")
-      parts.push(`-d '${escaped}'`)
-    }
-  }
-  const cmd = parts.join(' \\\n  ')
-  navigator.clipboard.writeText(cmd).then(() => ElMessage.success('已复制 curl 命令')).catch(() => ElMessage.error('复制失败'))
-}
+// 响应预览格式化 / curl 复制等已移至 ApiTest/resultFormat.js 与 ApiTest/CaseResultExpand.vue
 
 // ── ECharts ──
 const initChart = async () => {
@@ -2441,6 +2961,49 @@ watch(activeTab, (tab) => {
 .progress-card { margin-bottom: 10px; }
 .progress-label { font-size: 13px; color: #666; margin-bottom: 6px; }
 
+/* ── AI 生成对话框：方法论技能条 ── */
+.gen-skill-bar {
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: #f7f9fc;
+  border: 1px solid #e4e9f2;
+  border-radius: 8px;
+}
+.gsb-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #374151;
+  margin-bottom: 8px;
+}
+.gsb-hint {
+  width: 14px;
+  height: 14px;
+  line-height: 13px;
+  text-align: center;
+  border-radius: 50%;
+  border: 1px solid #c0c4cc;
+  color: #909399;
+  font-size: 10px;
+  cursor: help;
+}
+.gsb-items { display: flex; flex-direction: column; gap: 6px; }
+.gsb-item { display: flex; align-items: flex-start; gap: 8px; }
+.gsb-text {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: #909399;
+  line-height: 1.6;
+}
+.gsb-name { font-weight: 600; color: #303133; }
+.gsb-desc { color: #606266; }
+.gsb-warn { color: #e6a23c; display: inline-flex; align-items: center; gap: 3px; }
+
 /* ── AI 生成进度卡片 ── */
 .gen-progress-wrap {
   background: #fff;
@@ -2480,6 +3043,7 @@ watch(activeTab, (tab) => {
   transition: background .3s;
 }
 .gen-stage-dot.done { background: #52c41a; }
+.gen-stage-dot.error { background: #f56c6c; }
 .gen-stage-dot.pulsing { animation: genPulse 1.2s ease-in-out infinite; }
 @keyframes genPulse {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -2987,106 +3551,8 @@ watch(activeTab, (tab) => {
   background: #f8fafc;
 }
 
-/* 断言结果列表 */
-.assertion-list { display: flex; flex-direction: column; gap: 3px; }
+/* 断言结果 / 响应内容代码块的样式已随展开明细迁至 ApiTest/CaseResultExpand.vue（scoped） */
 
-.assertion-row {
-  border-left: 3px solid;
-  border-radius: 0 5px 5px 0;
-  padding: 5px 10px;
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.ar-pass { border-left-color: #52c41a; background: #f6ffed; }
-.ar-fail { border-left-color: #ff4d4f; background: #fff1f0; }
-
-.ar-main { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-
-.ar-icon { font-size: 13px; font-weight: 700; flex-shrink: 0; width: 14px; text-align: center; }
-.ar-pass .ar-icon { color: #52c41a; }
-.ar-fail .ar-icon { color: #ff4d4f; }
-
-.ar-desc { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-weight: 500; color: #333; }
-
-.ar-path {
-  background: rgba(0,0,0,.07);
-  padding: 0 5px;
-  border-radius: 3px;
-  font-family: 'SFMono-Regular', Consolas, monospace;
-  font-size: 11px;
-  color: #444;
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  display: inline-block;
-  vertical-align: middle;
-  cursor: default;
-  font-weight: 400;
-}
-
-.ar-op {
-  background: #e6f4ff;
-  color: #1677ff;
-  border-radius: 3px;
-  padding: 0 5px;
-  font-size: 11px;
-  font-weight: 400;
-}
-
-.ar-kv { display: flex; align-items: center; gap: 3px; }
-.ar-kv-label { color: #aaa; font-size: 11px; }
-.ar-kv code {
-  background: rgba(0,0,0,.07);
-  padding: 0 5px;
-  border-radius: 3px;
-  font-family: 'SFMono-Regular', Consolas, monospace;
-  font-size: 11px;
-  color: #555;
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  display: inline-block;
-  vertical-align: middle;
-}
-
-.ar-arrow { color: #bbb; font-size: 12px; }
-
-.ar-actual-pass code { color: #389e0d !important; background: #d9f7be !important; }
-.ar-actual-fail code { color: #cf1322 !important; background: #ffccc7 !important; }
-
-.ar-error {
-  margin-top: 3px;
-  padding-left: 20px;
-  color: #cf1322;
-  font-size: 11px;
-  font-style: italic;
-}
-
-/* 响应内容代码块 */
-.response-preview-code {
-  background: #1e1e2e;
-  color: #cdd6f4;
-  padding: 10px 14px;
-  border-radius: 6px;
-  margin: 0;
-  max-height: 200px;
-  overflow-y: auto;
-  white-space: pre;
-  overflow-x: auto;
-  font-family: 'SFMono-Regular', Consolas, 'Courier New', monospace;
-  font-size: 11.5px;
-  line-height: 1.65;
-  word-break: normal;
-}
-
-.response-preview-code :deep(.rp-key)  { color: #89b4fa; }
-.response-preview-code :deep(.rp-str)  { color: #a6e3a1; }
-.response-preview-code :deep(.rp-num)  { color: #fab387; }
-.response-preview-code :deep(.rp-bool) { color: #cba6f7; }
-.response-preview-code :deep(.rp-null) { color: #6c7086; font-style: italic; }
 /* ── 压测报告接口详情 ── */
 .report-section-title {
   font-size: 13px; font-weight: 600; color: #303133;
