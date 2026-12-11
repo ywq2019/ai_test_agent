@@ -63,16 +63,14 @@ services:
       retries: 3
       start_period: 40s
 
-  # ── ARQ Worker（任务队列执行器，需 Redis，可选）──────────────────────────────
-  # 启动方式：docker compose --profile worker up -d
-  # 可独立扩容：docker compose --profile worker up -d --scale worker=3
+  # ── ARQ Worker（任务队列执行器，需 Redis）──────────────────────────────
+  # 随 up -d 默认启动：.env.docker 默认启用 REDIS_URL，生成/渗透/计划均走队列，
+  # 缺 worker 时任务只入队不执行（界面卡住且无日志）；扩容：docker compose up -d --scale worker=3
   worker:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: ai-test-worker
-    profiles:
-      - worker
     command: ["python", "-m", "arq", "worker.arq_worker.WorkerSettings"]
     env_file:
       - .env.docker

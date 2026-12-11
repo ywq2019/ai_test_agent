@@ -15,11 +15,11 @@ Worker 启动（两种方式）：
   # 直接启动
   arq worker.arq_worker.WorkerSettings
 
-  # Docker（--profile worker）
-  docker compose --profile worker up -d
+  # Docker（随 up -d 默认启动）
+  docker compose up -d
 
   # 多实例扩容
-  docker compose --profile worker up -d --scale worker=3
+  docker compose up -d --scale worker=3
 """
 
 from __future__ import annotations
@@ -188,7 +188,7 @@ class WorkerSettings:
       arq worker.arq_worker.WorkerSettings
 
     Docker 多实例：
-      docker compose --profile worker up -d --scale worker=3
+      docker compose up -d --scale worker=3
 
     注意：arq 要求 redis_settings 为类变量（不能是 @property），
     此处使用延迟初始化方案兼容环境变量加载顺序。
