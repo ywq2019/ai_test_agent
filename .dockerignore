@@ -12,6 +12,7 @@ ui/dist/
 # 数据文件（服务器上走 Volume，不打包进镜像）
 *.db
 *.sqlite
+llm_config.json
 logs/
 reports/
 screenshots/

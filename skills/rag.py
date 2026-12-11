@@ -97,11 +97,10 @@ async def get_embeddings(texts: List[str]) -> Optional[List[List[float]]]:
     """
     if not texts:
         return []
-    from tools.config import settings
     import httpx
+    from tools.llm_client import get_llm_credentials
 
-    api_key = settings.AI_API_KEY
-    base_url = settings.AI_API_URL.rstrip("/")
+    api_key, base_url, _ = get_llm_credentials()
     if not api_key or not base_url:
         logger.warning("RAG: AI_API_KEY 或 AI_API_URL 未配置，跳过 embedding")
         return None

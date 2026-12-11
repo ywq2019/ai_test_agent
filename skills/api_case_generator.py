@@ -26,11 +26,12 @@ def SYSTEM_PROMPT():
 
 
 def _get_llm_config():
-    from tools.config import settings
+    from tools.llm_client import get_llm_credentials
+    api_key, base_url, model = get_llm_credentials()
     return {
-        "api_key": settings.AI_API_KEY,
-        "base_url": settings.AI_API_URL,
-        "model": settings.AI_MODEL or "deepseek-v4-flash",
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model,
     }
 
 

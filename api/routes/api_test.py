@@ -1060,7 +1060,8 @@ async def ai_generate_script(data: dict):
     func_name = (data.get("func_name") or "").strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt 不能为空")
-    if not settings.AI_API_KEY:
+    from tools.llm_client import get_llm_credentials
+    if not get_llm_credentials()[0]:
         raise HTTPException(status_code=400, detail="未配置 AI API Key，请先在 LLM 配置页面填写")
     available_modules = "hashlib, json, time, random, string, uuid, base64, re, requests, urllib.parse"
     system_prompt = (

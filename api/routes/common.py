@@ -348,10 +348,14 @@ async def get_llm_models():
         {"id": "yi-lightning",         "name": "Yi Lightning",        "provider": "01AI"},
     ]
     temperature = getattr(settings, "AI_TEMPERATURE", 0.5)
+    from tools.llm_client import get_llm_credentials, load_runtime_llm_config
+    cfg = load_runtime_llm_config()
+    cur_key, cur_url, cur_model = get_llm_credentials()
     return {
-        "current_model": settings.AI_MODEL, "current_model_name": settings.AI_MODEL_NAME,
-        "current_api_url": settings.AI_API_URL, "api_key_configured": bool(settings.AI_API_KEY),
-        "temperature": temperature, "models": available_models,
+        "current_model": cur_model,
+        "current_model_name": cfg.get("AI_MODEL_NAME") or settings.AI_MODEL_NAME,
+        "current_api_url": cur_url, "api_key_configured": bool(cur_key),
+        "temperature": cfg.get("AI_TEMPERATURE", temperature), "models": available_models,
     }
 
 
@@ -393,15 +397,27 @@ async def update_llm_model(config: LLMConfigRequest):
     env_lines = [line for line in env_lines if line.strip() or line == "\n"]
     with open(env_path, "w", encoding="utf-8") as f:
         f.writelines(env_lines)
+    # 同步落盘数据卷共享配置：容器部署下 worker 是独立进程独立文件系统，
+    # 只改本进程 settings 会让 worker 继续拿旧 Key（401）；落盘后两进程免重启生效
+    from tools.llm_client import save_runtime_llm_config
+    save_runtime_llm_config(
+        AI_MODEL=model or None,
+        AI_API_KEY=api_key or None,
+        AI_API_URL=api_url or None,
+        AI_MODEL_NAME=config.model_name or None,
+        AI_TEMPERATURE=config.temperature,
+    )
     return {"message": "LLM configuration updated", "model": settings.AI_MODEL, "api_url": settings.AI_API_URL}
 
 
 @router.post("/llm/test")
 async def test_llm_connection(request: LLMTestRequest):
     import httpx
-    test_model   = request.model   or settings.AI_MODEL
-    test_api_url = (request.api_url or settings.AI_API_URL).rstrip("/")
-    test_api_key = request.api_key or settings.AI_API_KEY
+    from tools.llm_client import get_llm_credentials
+    cred_key, cred_url, cred_model = get_llm_credentials()
+    test_model   = request.model   or cred_model
+    test_api_url = (request.api_url or cred_url).rstrip("/")
+    test_api_key = request.api_key or cred_key
     if not test_api_key:
         return {"success": False, "error": "API key is required"}
 

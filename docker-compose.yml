@@ -84,8 +84,12 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+    # 镜像级 HEALTHCHECK 探的是 4000 端口（仅 app 提供 HTTP），worker 不监听该端口
+    # 会被误报 unhealthy；worker 存活由 arq 心跳键体现，此处禁用镜像探针
+    healthcheck:
+      disable: true
 
-  # ── Nginx 反向代理（可选，默认不启动）──────────────────────────────────────
+  # ── Nginx 反向代理（可选，默认不启动）──────────────────────────────
   # 启动方式：docker compose --profile nginx up -d
   nginx:
     image: nginx:alpine

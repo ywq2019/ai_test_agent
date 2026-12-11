@@ -24,6 +24,7 @@ ui/dist/
 # 数据库 & 运行时产物
 *.db
 *.sqlite
+llm_config.json
 logs/
 reports/
 screenshots/

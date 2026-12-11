@@ -62,6 +62,7 @@ DEFAULT_MODULES = [
     "test_pro_max_prompt",
     "test_prompt_template_braces",
     "test_llm_max_tokens_cap",
+    "test_llm_runtime_config",
     "test_shard_retry",
     "test_disk_cleanup",
     "test_xmind_tree_export",

@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from typing import Optional, Dict, Any
 
 import httpx
@@ -84,6 +86,63 @@ _MODEL_MAX_OUTPUT = {
 # 429 必须重试：分段并发提取撞限流时若直接放弃，该批次会被调用方静默吞掉
 # （模块识别少一批、需求拆解少一段），需求分析就不完整了。
 _RETRYABLE_STATUS = {429, 502, 503, 504}
+
+
+# ── 运行时 LLM 配置（跨进程共享）───────────────────────────────────────
+# 大模型配置页保存原先只改本进程 settings + 写代码目录 .env：容器部署下
+# app/worker 是两进程两文件系统，worker 永远读不到新 Key（401 invalid_api_key），
+# 且 app 容器重建后写在其可写层的 .env 也会丢。改为落盘数据卷（UPLOAD_DIR
+# 父目录，即 /data，app/worker 共享挂载），两进程调用时按 mtime 缓存读取。
+_RUNTIME_CFG_CACHE: Dict[str, Any] = {"mtime": None, "data": {}}
+
+
+def runtime_config_path() -> Path:
+    """运行时配置文件路径：数据卷根目录下 llm_config.json（本地裸机为工作区根）。"""
+    from tools.config import settings
+    return Path(settings.UPLOAD_DIR).resolve().parent / "llm_config.json"
+
+
+def load_runtime_llm_config() -> dict:
+    """读运行时配置；文件不存在/损坏返回空 dict（回退 settings）。mtime 变化才重读。"""
+    p = runtime_config_path()
+    try:
+        mt = p.stat().st_mtime
+    except OSError:
+        return {}
+    if _RUNTIME_CFG_CACHE["mtime"] != mt:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            _RUNTIME_CFG_CACHE["data"] = data if isinstance(data, dict) else {}
+        except Exception:
+            _RUNTIME_CFG_CACHE["data"] = {}
+        _RUNTIME_CFG_CACHE["mtime"] = mt
+    return _RUNTIME_CFG_CACHE["data"] or {}
+
+
+def save_runtime_llm_config(**updates) -> None:
+    """合并写入运行时配置（原子替换），供配置页保存时调用；None 值跳过。"""
+    p = runtime_config_path()
+    cfg = load_runtime_llm_config()
+    cfg.update({k: v for k, v in updates.items() if v is not None})
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+    _RUNTIME_CFG_CACHE["mtime"] = None  # 本进程下次读取强制刷新
+
+
+def get_llm_credentials() -> tuple:
+    """统一凭据出口 (api_key, base_url, model)：运行时配置优先，缺省回退 settings。
+
+    所有 LLM/embedding 调用与配置守卫都必须走这里，保证配置页保存后
+    app 与 worker 两进程无需重启同时生效。
+    """
+    from tools.config import settings
+    cfg = load_runtime_llm_config()
+    api_key = cfg.get("AI_API_KEY") or settings.AI_API_KEY
+    base_url = (cfg.get("AI_API_URL") or settings.AI_API_URL or "").rstrip("/")
+    model = cfg.get("AI_MODEL") or settings.AI_MODEL or "deepseek-v4-flash"
+    return api_key, base_url, model
 
 
 def _cap_max_tokens(model: str, max_tokens: int) -> int:
@@ -292,9 +351,8 @@ async def call_llm(
     """
     from tools.config import settings
 
-    api_key  = settings.AI_API_KEY
-    base_url = (settings.AI_API_URL or "").rstrip("/")
-    model    = (model_override or "").strip() or settings.AI_MODEL or "deepseek-v4-flash"
+    api_key, base_url, default_model = get_llm_credentials()
+    model    = (model_override or "").strip() or default_model
 
     if not api_key or not base_url:
         raise RuntimeError("未配置 AI_API_KEY 或 AI_API_URL，请在大模型配置页填写后重试")
