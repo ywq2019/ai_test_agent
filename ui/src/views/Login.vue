@@ -21,8 +21,6 @@
           </el-button>
         </el-form-item>
       </el-form>
-
-      <div class="login-hint">默认账号：admin / admin123</div>
     </div>
   </div>
 </template>
@@ -85,11 +83,5 @@ const handleLogin = async () => {
   font-size: 20px;
   font-weight: 700;
   color: #1a1a1a;
-}
-.login-hint {
-  text-align: center;
-  font-size: 12px;
-  color: #bbb;
-  margin-top: 8px;
 }
 </style>
