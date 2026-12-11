@@ -33,8 +33,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 
 # ── Python 依赖（Playwright 浏览器已内置，跳过下载）──────────────────────────
+# 默认走阿里云 PyPI 镜像（国内服务器直连 PyPI 仅几十 kB/s，镜像内网级速度）；
+# 非国内环境构建可用 --build-arg PIP_INDEX_URL=https://pypi.org/simple 换回官方源
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.txt
 
 # ── 拷贝前端构建产物 ──────────────────────────────────────────────────────────
 COPY --from=frontend-builder /app/ui/dist ./ui/dist
