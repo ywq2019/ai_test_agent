@@ -113,6 +113,14 @@ async def get_embeddings(texts: List[str]) -> Optional[List[List[float]]]:
     url = f"{base_url}/v1/embeddings"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
+    # embedding 模型名随厂商：OpenAI 用 text-embedding-3-small，百炼只认
+    # text-embedding-v 系列；拿 OpenAI 名打百炼会 404 model_not_found
+    # （Key 生效后最常见的 404 来源，失败虽降级关键词检索但丢向量精度）
+    if "dashscope.aliyuncs.com" in base_url:
+        embed_model = "text-embedding-v3"
+    else:
+        embed_model = "text-embedding-3-small"
+
     # 分批请求（每批最多 20 条，避免超限）
     batch_size = 20
     all_vectors: List[List[float]] = []
@@ -121,8 +129,6 @@ async def get_embeddings(texts: List[str]) -> Optional[List[List[float]]]:
         async with httpx.AsyncClient(timeout=60, verify=False) as client:
             for i in range(0, len(texts), batch_size):
                 batch = texts[i:i + batch_size]
-                # 优先用 text-embedding-3-small，若 model 本身支持 embedding 则跟随配置
-                embed_model = "text-embedding-3-small"
                 payload = {"model": embed_model, "input": batch}
                 resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()

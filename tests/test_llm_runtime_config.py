@@ -7,7 +7,8 @@ app/worker 是两进程两文件系统：worker 拿不到新 Key 持续 401 inva
 父目录，app/worker 共享挂载），所有凭据读取收口到 get_llm_credentials。
 
 覆盖：无文件回退 settings、文件优先、mtime 缓存命中与刷新、损坏文件降级、
-save 合并写与 None 跳过、call_llm 与 rag embedding 实际带上运行时 Key。
+save 合并写与 None 跳过、call_llm 与 rag embedding 实际带上运行时 Key、
+embedding 模型名随厂商（百炼 text-embedding-v3 / OpenAI 3-small）。
 
 纯函数 + 打桩，不依赖 pytest，由 tests/run_offline.py 反射调用所有 test_*。
 """
@@ -142,6 +143,7 @@ class _FakeResp:
 class _CapClient:
     def __init__(self):
         self.headers = None
+        self.payload = None
 
     async def __aenter__(self):
         return self
@@ -151,6 +153,7 @@ class _CapClient:
 
     async def post(self, url, json=None, headers=None):
         self.headers = headers
+        self.payload = json
         return _FakeResp()
 
 
@@ -175,3 +178,16 @@ def test_rag_embeddings_send_runtime_key():
             vectors = asyncio.run(rag.get_embeddings(["文本"]))
         assert vectors == [[0.1, 0.2]]
         assert fake.headers["Authorization"] == "Bearer rt-key"
+
+
+def test_embeddings_model_follows_provider():
+    """百炼只认 text-embedding-v 系列，OpenAI 名打百炼会 404 model_not_found。"""
+    from skills import rag
+    for url, expect in (("https://dashscope.aliyuncs.com/compatible-mode", "text-embedding-v3"),
+                        ("https://api.openai.com", "text-embedding-3-small")):
+        with _isolated_cfg() as cfg:
+            _write_cfg(cfg, {"AI_API_KEY": "rt-key", "AI_API_URL": url})
+            fake = _CapClient()
+            with patch.object(httpx, "AsyncClient", lambda **kw: fake):
+                asyncio.run(rag.get_embeddings(["文本"]))
+            assert fake.payload["model"] == expect, f"{url} 应用 {expect}"
