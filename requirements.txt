@@ -31,3 +31,5 @@ beautifulsoup4==4.12.3
 arq>=0.26.0
 redis>=5.0.0
 Faker>=20.0
+# zoneinfo 时区数据（Asia/Shanghai）：精简 Linux 镜像无系统 tzdata 时由此包兜底
+tzdata>=2024.1

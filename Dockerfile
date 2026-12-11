@@ -17,9 +17,11 @@ WORKDIR /app
 # ── 系统依赖 ──────────────────────────────────────────────────────────────────
 # curl：healthcheck 使用
 # fonts-noto-cjk：PDF 导出中文字体支持
+# tzdata：系统时区数据（zoneinfo/Asia/Shanghai 与容器本地时间戳依赖）
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         fonts-noto-cjk \
+        tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python 环境变量 ──────────────────────────────────────────────────────────
