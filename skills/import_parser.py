@@ -86,6 +86,28 @@ def parse_postman(data: dict, base_url: str = "") -> List[Dict]:
             body = {e["key"]: e.get("value", "") for e in body_obj.get("formdata", []) if not e.get("disabled") and e.get("type") != "file"}
             body_type = "form"
 
+        # 平台扩展块（item 级 x-ai-test）：Postman 原生格式没有变量提取/前置用例/轮询语义，
+        # 本平台生成的导入包把这些配置写进扩展块；真实 Postman 导出无此块时走默认值，向后兼容
+        ext = item.get("x-ai-test")
+        if not isinstance(ext, dict):
+            ext = {}
+        assertions = [{"type": "status_code", "expected": 200}]
+        ext_assertions = ext.get("assertions")
+        if isinstance(ext_assertions, list) and ext_assertions and all(isinstance(a, dict) for a in ext_assertions):
+            assertions = ext_assertions
+        priority = ext.get("priority") if ext.get("priority") in ("P0", "P1", "P2", "P3") else "P1"
+        var_extracts = [e for e in (ext.get("var_extracts") or [])
+                        if isinstance(e, dict) and e.get("name") and e.get("path")] or None
+        poll = ext.get("poll_config")
+        poll_config = poll if isinstance(poll, dict) and (poll.get("path") or "").strip() else None
+        setup_refs = []
+        for ref in ext.get("setup") or []:
+            if isinstance(ref, str) and ref.strip():
+                setup_refs.append({"name": ref.strip()})
+            elif isinstance(ref, dict) and (ref.get("name") or "").strip():
+                setup_refs.append({"module": (ref.get("module") or "").strip() or None,
+                                   "name": ref["name"].strip()})
+
         cases.append({
             "name": name,
             "module": module,
@@ -96,10 +118,13 @@ def parse_postman(data: dict, base_url: str = "") -> List[Dict]:
             "body": body,
             "body_type": body_type,
             "body_raw": body_raw,
-            "assertions": [{"type": "status_code", "expected": 200}],
-            "priority": "P1",
+            "assertions": assertions,
+            "priority": priority,
             "description": item.get("description") or "",
             "enabled": True,
+            "var_extracts": var_extracts,
+            "poll_config": poll_config,
+            "setup_refs": setup_refs,
         })
 
     for item in data.get("item", []):
@@ -107,6 +132,33 @@ def parse_postman(data: dict, base_url: str = "") -> List[Dict]:
 
     logger.info(f"[import] Postman 导入: {collection_name}，解析 {len(cases)} 条用例")
     return cases
+
+
+def resolve_setup_refs(setup_refs: List[Dict], candidates: List[Dict], own_module: str = "") -> tuple:
+    """把前置用例引用按「模块+用例名」解析成用例 id（跨导入包/跨文件链式引用）。
+
+    candidates: [{"id", "module", "name"}]，项目内已有用例+本次新导入用例（调用方排除自身）。
+    返回 (ids, missing)：missing 为未解析引用的描述串，由调用方决定警告文案；
+    只给名字且多模块同名时优先本模块。解析不到不报错，导入不被阻断。
+    """
+    ids: List[int] = []
+    missing: List[str] = []
+    for ref in setup_refs or []:
+        name = (ref.get("name") or "").strip()
+        mod = (ref.get("module") or "").strip()
+        pool = [c for c in candidates if c.get("name") == name]
+        if mod:
+            pool = [c for c in pool if c.get("module") == mod]
+        elif own_module:
+            same = [c for c in pool if c.get("module") == own_module]
+            pool = same or pool
+        if not pool:
+            missing.append(f"{mod + '/' if mod else ''}{name}")
+            continue
+        cid = pool[0]["id"]
+        if cid not in ids:
+            ids.append(cid)
+    return ids, missing
 
 
 def parse_har(data: dict, base_url: str = "") -> List[Dict]:

@@ -148,6 +148,7 @@
             </el-popover>
             <el-divider direction="vertical" style="margin:0 12px;height:16px" />
             <span style="font-size:13px;color:#606266;margin-right:8px">{{ auth.username }}</span>
+            <el-button size="small" text @click="openChangePwd" style="margin-right:4px">修改密码</el-button>
             <el-button v-if="auth.role === 'admin'" size="small" text @click="openUserMgr" style="margin-right:4px">用户管理</el-button>
             <el-button size="small" text type="danger" @click="handleLogout">退出</el-button>
           </div>
@@ -227,6 +228,25 @@
           </template>
         </el-table-column>
       </el-table>
+    </el-dialog>
+
+    <!-- 自助修改密码 Dialog -->
+    <el-dialog v-model="changePwdVisible" title="修改密码" width="420px" destroy-on-close>
+      <el-form :model="changePwdForm" label-width="84px" size="default" @submit.prevent>
+        <el-form-item label="原密码" required>
+          <el-input v-model="changePwdForm.oldPassword" type="password" show-password placeholder="请输入当前密码" />
+        </el-form-item>
+        <el-form-item label="新密码" required>
+          <el-input v-model="changePwdForm.newPassword" type="password" show-password placeholder="不少于6位" />
+        </el-form-item>
+        <el-form-item label="确认新密码" required>
+          <el-input v-model="changePwdForm.confirmPassword" type="password" show-password placeholder="再次输入新密码" @keyup.enter="handleChangePwd" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="changePwdVisible = false">取消</el-button>
+        <el-button type="primary" :loading="changingPwd" @click="handleChangePwd">确认修改</el-button>
+      </template>
     </el-dialog>
   </div>
 </template>
@@ -384,6 +404,34 @@ const handleDeleteUser = async (row) => {
   await userApi.delete(row.username)
   userList.value = userList.value.filter(u => u.username !== row.username)
   ElMessage.success('已删除')
+}
+
+// ── 自助修改密码 ─────────────────────────────────────────────────────────────
+const changePwdVisible = ref(false)
+const changingPwd = ref(false)
+const changePwdForm = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' })
+
+const openChangePwd = () => {
+  Object.assign(changePwdForm, { oldPassword: '', newPassword: '', confirmPassword: '' })
+  changePwdVisible.value = true
+}
+
+const handleChangePwd = async () => {
+  if (!changePwdForm.oldPassword) return ElMessage.warning('请输入原密码')
+  if (!changePwdForm.newPassword || changePwdForm.newPassword.length < 6) {
+    return ElMessage.warning('新密码不能少于6位')
+  }
+  if (changePwdForm.newPassword !== changePwdForm.confirmPassword) {
+    return ElMessage.warning('两次输入的新密码不一致')
+  }
+  changingPwd.value = true
+  try {
+    await userApi.changePassword(changePwdForm.oldPassword, changePwdForm.newPassword)
+    changePwdVisible.value = false
+    ElMessage.success('密码修改成功，下次登录请使用新密码')
+  } finally {
+    changingPwd.value = false
+  }
 }
 
 const pageTitle = computed(() => {

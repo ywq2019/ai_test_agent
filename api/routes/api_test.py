@@ -859,7 +859,9 @@ async def import_cases(
             body_type=c.get("body_type", "json"),
             body_raw=c.get("body_raw", ""),
             assertions=c.get("assertions"),
-            var_extracts=None,
+            var_extracts=c.get("var_extracts"),
+            poll_config=c.get("poll_config"),
+            setup_cases=None,
             priority=c.get("priority", "P1"),
             description=c.get("description", ""),
             enabled=True,
@@ -870,7 +872,34 @@ async def import_cases(
     for case in created:
         await db.refresh(case)
 
-    return {"imported": len(created), "message": f"成功导入 {len(created)} 条用例"}
+    # 前置用例引用按「模块+用例名」在项目内解析（含本次新导入用例），
+    # 支持跨导入包的链式引用；解析不到的引用只警告不阻断导入
+    from skills.import_parser import resolve_setup_refs
+    rows = (await db.execute(
+        select(ApiCase.id, ApiCase.name, ApiCase.module).where(ApiCase.project_id == project_id)
+    )).all()
+    candidates = [{"id": r.id, "name": r.name, "module": r.module} for r in rows]
+    warnings = []
+    changed = False
+    for c, case in zip(cases, created):
+        refs = c.get("setup_refs") or []
+        if not refs:
+            continue
+        ids, missing = resolve_setup_refs(
+            refs, [x for x in candidates if x["id"] != case.id], own_module=case.module,
+        )
+        if ids:
+            case.setup_cases = ids
+            changed = True
+        for m in missing:
+            warnings.append(f"用例「{case.name}」的前置用例「{m}」在本项目未找到，已跳过，请在编辑页手动配置")
+    if changed:
+        await db.commit()
+
+    message = f"成功导入 {len(created)} 条用例"
+    if warnings:
+        message += "。注意：" + "；".join(warnings)
+    return {"imported": len(created), "message": message, "warnings": warnings}
 
 
 @router.post("/api-test/projects/{project_id}/cases/generate-from-code")

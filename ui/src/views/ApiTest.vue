@@ -1654,7 +1654,11 @@ const handleImportFile = async (file) => {
     const formData = new FormData()
     formData.append('file', file)
     const res = await apiTestApi.importCases(currentProject.value.id, formData)
-    ElMessage.success(res.message || `成功导入 ${res.imported} 条用例`)
+    // 带前置未解析警告时文案较长，3s 默认时长读不完，沿用转型失败提示的 8s 先例
+    ElMessage.success({
+      message: res.message || `成功导入 ${res.imported} 条用例`,
+      duration: res.warnings?.length ? 8000 : 3000,
+    })
     await loadCases()
   } catch (e) {
     ElMessage.error('导入失败：' + (e?.response?.data?.detail || e?.message || ''))

@@ -277,6 +277,7 @@ export const userApi = {
   create: (data) => api.post('/auth/users', data),
   delete: (username) => api.delete(`/auth/users/${username}`),
   resetPassword: (username, newPassword) => api.put(`/auth/users/${username}/password`, { new_password: newPassword }),
+  changePassword: (oldPassword, newPassword) => api.put('/auth/password', { old_password: oldPassword, new_password: newPassword }),
 }
 
 export const workspaceApi = {
