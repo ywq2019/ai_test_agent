@@ -18,6 +18,9 @@ WORKDIR /app
 # curl：healthcheck 使用
 # fonts-noto-cjk：PDF 导出中文字体支持
 # tzdata：系统时区数据（zoneinfo/Asia/Shanghai 与容器本地时间戳依赖）
+# DEBIAN_FRONTEND=noninteractive：tzdata 安装会弹交互式时区选择问答，
+# 构建环境无人应答会永久挂起，必须非交互（默认 Etc/UTC，业务时区由代码显式指定）
+ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         fonts-noto-cjk \
