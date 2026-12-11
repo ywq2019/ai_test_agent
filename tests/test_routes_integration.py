@@ -232,6 +232,25 @@ async def test_create_user_short_password(client: AsyncClient, admin_token: str)
     assert resp.status_code == 400
 
 
+async def test_create_user_default_password(client: AsyncClient, admin_token: str):
+    """不传密码时使用默认密码 123456，成员可直接登录。"""
+    resp = await client.post(
+        "/api/v1/auth/users",
+        json={"username": "default_pwd_user", "role": "user"},
+        headers=_auth(admin_token),
+    )
+    assert resp.status_code == 200
+
+    login_resp = await client.post(
+        "/api/v1/auth/login",
+        json={"username": "default_pwd_user", "password": "123456"},
+    )
+    assert login_resp.status_code == 200
+
+    # 清理
+    await client.delete("/api/v1/auth/users/default_pwd_user", headers=_auth(admin_token))
+
+
 async def test_non_admin_cannot_list_users(client: AsyncClient, admin_token: str):
     """普通用户访问 /auth/users 应返回 403。"""
     # 创建普通用户

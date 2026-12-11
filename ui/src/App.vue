@@ -181,17 +181,12 @@
       <el-form v-if="showCreateUser" :model="newUserForm" label-width="72px" size="small"
         style="background:#f8fafc;border-radius:8px;padding:14px 16px;margin-bottom:12px;border:1px solid #ebeef5">
         <el-row :gutter="12">
-          <el-col :span="8">
+          <el-col :span="12">
             <el-form-item label="用户名">
               <el-input v-model="newUserForm.username" placeholder="登录用户名" />
             </el-form-item>
           </el-col>
-          <el-col :span="8">
-            <el-form-item label="密码">
-              <el-input v-model="newUserForm.password" type="password" show-password placeholder="不少于6位" />
-            </el-form-item>
-          </el-col>
-          <el-col :span="8">
+          <el-col :span="12">
             <el-form-item label="角色">
               <el-select v-model="newUserForm.role" style="width:100%">
                 <el-option label="普通用户" value="user" />
@@ -200,6 +195,9 @@
             </el-form-item>
           </el-col>
         </el-row>
+        <div style="font-size:12px;color:#909399;margin-bottom:10px">
+          新成员默认密码 123456，请提醒其登录后在右上角「修改密码」中自行修改
+        </div>
         <div style="display:flex;justify-content:flex-end;gap:8px">
           <el-button size="small" @click="showCreateUser = false">取消</el-button>
           <el-button size="small" type="primary" :loading="creatingUser" @click="handleCreateUser">确认创建</el-button>
@@ -353,7 +351,7 @@ const userList = ref([])
 const loadingUsers = ref(false)
 const showCreateUser = ref(false)
 const creatingUser = ref(false)
-const newUserForm = reactive({ username: '', password: '', role: 'user' })
+const newUserForm = reactive({ username: '', role: 'user' })
 
 const formatUserTime = (iso) => {
   if (!iso) return ''
@@ -374,16 +372,16 @@ const openUserMgr = async () => {
 }
 
 const handleCreateUser = async () => {
-  if (!newUserForm.username.trim() || !newUserForm.password) {
-    return ElMessage.warning('用户名和密码不能为空')
+  if (!newUserForm.username.trim()) {
+    return ElMessage.warning('用户名不能为空')
   }
   creatingUser.value = true
   try {
     const u = await userApi.create({ ...newUserForm })
     userList.value.push(u)
     showCreateUser.value = false
-    Object.assign(newUserForm, { username: '', password: '', role: 'user' })
-    ElMessage.success(`用户 ${u.username} 创建成功`)
+    Object.assign(newUserForm, { username: '', role: 'user' })
+    ElMessage.success(`用户 ${u.username} 创建成功，默认密码 123456，请提醒其登录后自行修改`)
   } finally {
     creatingUser.value = false
   }

@@ -91,10 +91,11 @@ async def create_user(
     db: AsyncSession = Depends(get_db),
 ):
     username = data.get("username", "").strip()
-    password = data.get("password", "")
+    # 未传密码时使用默认密码，成员登录后通过自助改密入口自行修改
+    password = data.get("password") or "123456"
     role = data.get("role", "user")
-    if not username or not password:
-        raise HTTPException(status_code=400, detail="用户名和密码不能为空")
+    if not username:
+        raise HTTPException(status_code=400, detail="用户名不能为空")
     if len(password) < 6:
         raise HTTPException(status_code=400, detail="密码不能少于6位")
     if role not in ("admin", "user"):
