@@ -6,17 +6,18 @@ services:
     container_name: ai-test-db
     env_file:
       - .env.docker
-    environment:
-      POSTGRES_DB:       ${POSTGRES_DB:-uitest}
-      POSTGRES_USER:     ${POSTGRES_USER:-uitest}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-uitest123456}
+    # 注意：不要在这里加 environment: POSTGRES_* 覆盖层！
+    # ${VAR:-default} 是 compose 插值，只读 shell/.env，不读 env_file，
+    # 服务器无 .env 时会落回默认旧密码，覆盖 env_file 的新密码导致 app 鉴权失败。
+    # POSTGRES_DB/USER/PASSWORD 统一由 env_file(.env.docker) 注入容器。
     volumes:
       - pg_data:/var/lib/postgresql/data
     networks:
       - ai-test-net
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-uitest} -d ${POSTGRES_DB:-uitest}"]
+      # $$ 转义：在容器内取 env_file 注入的环境变量，而非 compose 插值
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 10s
       timeout: 5s
       retries: 5
