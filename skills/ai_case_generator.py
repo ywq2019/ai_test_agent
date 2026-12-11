@@ -3728,7 +3728,9 @@ Step 3：新文档中有但旧文档没有的模块归入 added。
                     step_xml = ""
                     for i, s in enumerate(steps, 1):
                         # 剥掉步骤文本自带的序号，避免「1. 1. xxx」双重编号
-                        step_xml += topic(f"{i}. {_re_step.sub(r'^\d+\.\s*', '', str(s).strip())}")
+                        # 正则替换提到 f-string 外：表达式内含反斜杠在 Python 3.12 以下会 SyntaxError
+                        step_text = _re_step.sub(r'^\d+\.\s*', '', str(s).strip())
+                        step_xml += topic(f"{i}. {step_text}")
                     branches += topic("步骤", step_xml)
                 if expected:
                     branches += topic(f"预期结果：{expected}")
