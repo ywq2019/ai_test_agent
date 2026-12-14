@@ -331,6 +331,7 @@
               <div v-if="execResults.length > 0" class="unit-result-wrap">
                 <el-table :data="execResults" size="small" max-height="560" stripe
                   :row-key="(r) => `${r.case_id}_${r.row_index ?? ''}`"
+                  :span-method="execCsvSpan"
                   :row-class-name="({ row }) => row.status === 'passed' ? 'result-pass-row' : 'result-fail-row'">
                   <!-- 展开明细复用 CaseResultExpand 子组件，与「测试报告 - 报告详情」为同一份实现 -->
                   <el-table-column type="expand">
@@ -1075,7 +1076,8 @@ async def create_order(user_id: int, product_id: int, quantity: int):
                反复跑同一批用例时不同报告的 case_id 又会相同，故再前缀 report id，
                否则 el-table type=expand 会按 row-key 复用展开内容而串页 -->
           <el-table :data="selectedReport.details" size="small" max-height="560" stripe
-            :row-key="(r) => `${selectedReport.id}_${r.case_id}_${r.row_index ?? ''}`">
+            :row-key="(r) => `${selectedReport.id}_${r.case_id}_${r.row_index ?? ''}`"
+            :span-method="reportCsvSpan">
             <!-- 展开明细复用 CaseResultExpand 子组件，与「单测执行」结果表为同一份实现 -->
             <el-table-column type="expand">
               <template #default="{ row }">
@@ -1749,6 +1751,28 @@ const lastExecStatus = ref('')
 const execResults = ref([])
 // 只有按行遍历的结果才带 row_index（数据驱动 / 绑定了数据集的单测），否则不占一列
 const hasCsvRows = computed(() => execResults.value.some(r => r.row_index))
+
+// 同一数据行的连续结果合并「数据行」单元格：一个徽标跨整链几行，
+// 一眼看出「这几条接口是同一行数据跑出来的」，不用逐行对徽标
+const csvRowSpans = (list) => {
+  const spans = []
+  const same = (a, b) => a.row_index && a.row_index === b.row_index
+    && (a.dataset_id ?? null) === (b.dataset_id ?? null)
+  for (let i = 0; i < list.length; i++) {
+    if (i > 0 && same(list[i - 1], list[i])) { spans.push(0); continue }
+    let n = 1
+    while (i + n < list.length && same(list[i], list[i + n])) n++
+    spans.push(n)
+  }
+  return spans
+}
+const makeCsvSpan = (spans) => ({ column, rowIndex }) => {
+  if (column.label !== '数据行') return { rowspan: 1, colspan: 1 }
+  const n = spans.value[rowIndex] ?? 1
+  return n > 0 ? { rowspan: n, colspan: 1 } : { rowspan: 0, colspan: 0 }
+}
+const execCsvSpan = makeCsvSpan(computed(() => csvRowSpans(execResults.value)))
+const reportCsvSpan = makeCsvSpan(computed(() => csvRowSpans(selectedReport.value?.details || [])))
 const execSummary = reactive({ passed: 0, failed: 0, pass_rate: 0 })
 
 // ── 压测 ──

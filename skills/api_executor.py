@@ -123,11 +123,31 @@ class ExecContext:
         self.setup_done = False
 
 
+def _case_var_refs(case: Dict) -> set:
+    """扫用例请求里引用的局部变量名 {{var:x}}（path/params/headers/body/body_raw）。"""
+    import json as _json
+    import re as _re
+    parts = [str(case.get("path") or ""), str(case.get("body_raw") or "")]
+    for key in ("params", "headers", "body"):
+        val = case.get(key)
+        if val is not None:
+            parts.append(_json.dumps(val, ensure_ascii=False))
+    return set(_re.findall(r"\{\{var:(\w+)\}\}", "\n".join(parts)))
+
+
+def _case_local_extracts(case: Dict) -> set:
+    """用例提取的局部变量名；global  scope 是跨行共享的全局池，不算行内接力。"""
+    return {v.get("name") for v in (case.get("var_extracts") or [])
+            if isinstance(v, dict) and v.get("name")
+            and (v.get("scope") or "local") != "global"}
+
+
 def build_downstream_chain(cases: List[Dict], root_id: int) -> List[Dict]:
     """从 root 出发按依赖序收集传递下游依赖者（数据驱动联动执行用）。
 
-    cases 为项目内全量用例 dict（含 setup_cases 引用）。某用例的前置引用了
-    链内用例才会被收进链，因此天然顺序 = 执行顺序（创建→查询→再加工→查询）。
+    依赖边有两种：前置引用（setup_cases 指向链内用例），以及变量接力
+    （请求里 {{var:x}} 消费了链内用例提取的局部变量）——真实流程常用
+    后者串「创建→查询→再加工」，不配前置，只认前置会把它们漏成单跑。
     循环引用靠 in_chain 集合截断，不会死循环；与 root 无依赖关系的用例不收，
     保证无下游时行为与旧版单用例执行完全一致。
     """
@@ -137,6 +157,7 @@ def build_downstream_chain(cases: List[Dict], root_id: int) -> List[Dict]:
         return []
     chain = [root]
     in_chain = {root_id}
+    chain_vars = _case_local_extracts(root)
     while True:
         added = False
         for c in cases:
@@ -145,9 +166,10 @@ def build_downstream_chain(cases: List[Dict], root_id: int) -> List[Dict]:
                 continue
             refs = {sc.get("case_id") for sc in (c.get("setup_cases") or [])
                     if isinstance(sc, dict)}
-            if refs & in_chain:
+            if refs & in_chain or _case_var_refs(c) & chain_vars:
                 chain.append(c)
                 in_chain.add(cid)
+                chain_vars |= _case_local_extracts(c)
                 added = True
         if not added:
             break
