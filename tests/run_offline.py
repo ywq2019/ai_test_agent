@@ -53,6 +53,7 @@ DEFAULT_MODULES = [
     "test_api_multipart",
     "test_attachment_store",
     "test_dataset_store",
+    "test_dataset_delete",
     "test_mock_template",
     "test_mock_ai_parse",
     "test_gen_biz_code_assertion",

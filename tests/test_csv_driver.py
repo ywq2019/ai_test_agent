@@ -27,6 +27,32 @@ def test_decode_plain_ascii_is_lossless():
     assert text == "a,b\n1,2\n"
 
 
+def test_decode_rejects_xlsx_renamed_to_csv():
+    """改名的 .xlsx 不能走 latin-1 兜底解出乱码行静默入库。"""
+    try:
+        decode_csv_bytes(b"PK\x03\x04\x14\x00" + b"\x08" * 64)
+        assert False, "应当拒收 xlsx 魔数"
+    except ValueError as e:
+        assert "Excel" in str(e) and "另存为" in str(e)
+
+
+def test_decode_rejects_old_xls():
+    try:
+        decode_csv_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 32)
+        assert False, "应当拒收 xls 魔数"
+    except ValueError as e:
+        assert ".xls" in str(e)
+
+
+def test_decode_rejects_utf16_binary():
+    """Excel「Unicode 文本」导出是 UTF-16，带 \x00，不是纯文本 CSV。"""
+    try:
+        decode_csv_bytes("uid\n1\n".encode("utf-16"))
+        assert False, "应当拒收含 \\x00 的二进制内容"
+    except ValueError as e:
+        assert "二进制" in str(e)
+
+
 # ── 列名规范化 ────────────────────────────────────────────────────────────────
 
 def test_normalize_illegal_chars():
@@ -54,6 +80,37 @@ def test_parse_normal_rows():
     assert ds["rows"] == [{"uid": "1", "pass": "abc"}, {"uid": "2", "pass": "def"}]
     assert ds["columns"] == ["uid", "pass"]
     assert ds["truncated"] is False
+
+
+def test_parse_crlf_rows_no_stray_cr():
+    """Excel 导出的 CRLF：行尾不能残留 \r，否则变量值带着回车发给接口。"""
+    ds = parse_csv_dataset("uid,pass\r\n1,abc\r\n2,def\r\n")
+    assert ds["rows"] == [{"uid": "1", "pass": "abc"}, {"uid": "2", "pass": "def"}]
+
+
+def test_parse_quoted_multiline_cell_crlf():
+    """引号包裹的多行单元格（提示词/文案常见）：旧实现未传 newline=''，
+    StringIO 只按 \n 切行导致字段内残留 \r，csv 模块抛
+    'new-line character seen in unquoted field'。"""
+    content = 'uid,prompt\r\n1,"第一行\r\n第二行\r\n第三行"\r\n2,plain\r\n'
+    ds = parse_csv_dataset(content)
+    assert len(ds["rows"]) == 2
+    assert ds["rows"][0] == {"uid": "1", "prompt": "第一行\r\n第二行\r\n第三行"}
+    assert ds["rows"][1] == {"uid": "2", "prompt": "plain"}
+
+
+def test_parse_quoted_multiline_cell_lf_keep_spaces():
+    """LF 换行的多行单元格 + keep_spaces：单元格内容原样保留。"""
+    content = 'uid,text\n1," a \n b "\n'
+    kept = parse_csv_dataset(content, keep_spaces=True)["rows"]
+    assert kept == [{"uid": "1", "text": " a \n b "}]
+
+
+def test_parse_bom_crlf_leading_blank_lines():
+    """BOM + 开头空行 + CRLF 叠加：仍只剥头部，不影响数据行。"""
+    ds = parse_csv_dataset("\ufeff\r\n\r\nuid,pass\r\n1,abc\r\n")
+    assert ds["columns"] == ["uid", "pass"]
+    assert ds["rows"] == [{"uid": "1", "pass": "abc"}]
 
 
 def test_parse_short_row_no_crash():

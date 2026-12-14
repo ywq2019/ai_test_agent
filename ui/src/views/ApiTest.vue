@@ -1697,15 +1697,33 @@ const removeDataset = async (row) => {
   } catch { return }
   try {
     await apiTestApi.deleteDataset(row.id)
-    ElMessage.success('已删除')
+  } catch (e) {
+    if (e?.response?.status !== 409) {
+      ElMessage.error('删除失败：' + (e?.response?.data?.detail || e?.message || ''))
+      return
+    }
+    // 被引用：列出去处让用户确认「解绑并删除」，否则删不掉又不知道怎么办
+    try {
+      await ElMessageBox.confirm(
+        `${e.response.data.detail}。确认删除将同时解除这些用例/步骤的绑定（恢复普通单次执行）。`,
+        '数据集被引用', { type: 'warning', confirmButtonText: '解绑并删除', cancelButtonText: '取消' },
+      )
+    } catch { return }
+    try {
+      const res = await apiTestApi.deleteDataset(row.id, true)
+      ElMessage.success(res?.message || '已删除')
+    } catch (e2) {
+      ElMessage.error('删除失败：' + (e2?.response?.data?.detail || e2?.message || ''))
+      return
+    }
     if (datasetPreview.value?.id === row.id) datasetPreview.value = null
     loadDatasets()
-  } catch (e) {
-    // 被引用时后端会 409 并列出去处，那句提示比“删除失败”有用得多
-    ElMessage.warning(e?.response?.status === 409
-      ? e.response.data.detail
-      : '删除失败：' + (e?.response?.data?.detail || e?.message || ''))
+    loadCases()   // 用例上的 CSV 徽标与绑定提示需要同步刷新
+    return
   }
+  ElMessage.success('已删除')
+  if (datasetPreview.value?.id === row.id) datasetPreview.value = null
+  loadDatasets()
 }
 
 // 转为 Mock：把当前用例的接口定义存入 sessionStorage，跳到 Mock 页自动打开 AI 生成对话框（kind=case）

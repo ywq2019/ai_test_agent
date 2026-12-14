@@ -1256,8 +1256,8 @@ async def execute_data_driven(
             )
         # 多编码探测：中文版 Excel 导出的「CSV(逗号分隔)」是 GBK，旧实现按 utf-8 硬解会乱码
         from skills.csv_driver import decode_csv_bytes, parse_csv_dataset
-        content, encoding = decode_csv_bytes(content_bytes)
         try:
+            content, encoding = decode_csv_bytes(content_bytes)
             parsed = parse_csv_dataset(content, keep_spaces=bool(keep_spaces),
                                        max_rows=settings.CSV_MAX_ROWS)
         except Exception as e:
@@ -1674,8 +1674,8 @@ async def upload_dataset(
             detail=f"CSV 超过 {settings.MAX_UPLOAD_SIZE // 1024 // 1024}MB 上限",
         )
 
-    content, encoding = decode_csv_bytes(raw)
     try:
+        content, encoding = decode_csv_bytes(raw)
         parsed = parse_csv_dataset(content, keep_spaces=bool(keep_spaces),
                                    max_rows=settings.CSV_MAX_ROWS)
     except Exception as e:
@@ -1819,7 +1819,7 @@ async def delete_dataset(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """删除数据集。被用例或计划步骤引用时默认拦下，force=true 才强删。"""
+    """删除数据集。被用例或计划步骤引用时默认拦下，force=true 强删并同步解绑。"""
     ds = (await db.execute(
         select(ApiDataset).where(ApiDataset.id == dataset_id)
     )).scalar_one_or_none()
@@ -1827,18 +1827,31 @@ async def delete_dataset(
         raise HTTPException(status_code=404, detail="数据集不存在")
     await _require_dataset_access(db, ds, current_user, "删除数据集")
 
+    unbound = 0
     if not force:
         refs = await _dataset_refs(db, dataset_id)
         if refs:
             names = "、".join(f"{r['name']}({r['where']})" for r in refs[:5])
             raise HTTPException(
                 status_code=409,
-                detail=f"该数据集被 {len(refs)} 处引用：{names}；确认要删请传 force=true",
+                detail=f"该数据集被 {len(refs)} 处引用：{names}",
             )
+    else:
+        # 强删同步解绑：留着悬空 dataset_id 会让执行静默退化成“无数据单跑”，
+        # 用例看起来还绑着却跑不出行，比报错更难查
+        from sqlalchemy import update as sql_update
+        r1 = await db.execute(
+            sql_update(ApiCase).where(ApiCase.dataset_id == dataset_id).values(dataset_id=None))
+        r2 = await db.execute(
+            sql_update(TestPlanStep).where(TestPlanStep.dataset_id == dataset_id).values(dataset_id=None))
+        unbound = (r1.rowcount or 0) + (r2.rowcount or 0)
 
     await db.delete(ds)
     await db.commit()
-    return {"message": "已删除"}
+    msg = "已删除"
+    if unbound:
+        msg += f"，并解除 {unbound} 处用例/步骤绑定"
+    return {"message": msg, "unbound": unbound}
 
 
 async def _require_dataset_access(db: AsyncSession, ds, current_user: User, action: str) -> None:

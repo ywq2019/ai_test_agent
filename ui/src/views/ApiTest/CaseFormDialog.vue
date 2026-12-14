@@ -695,7 +695,8 @@ const ensureDsOptions = async () => {
   await loadDs()
 }
 
-const onDsDropdown = (visible) => { if (visible) ensureDsOptions() }
+// 每次展开都重拉：别处刚删掉的数据集不能还残留在候选里
+const onDsDropdown = (visible) => { if (visible) loadDs() }
 
 const onDsUploadPicked = async (e) => {
   const file = e.target.files?.[0]

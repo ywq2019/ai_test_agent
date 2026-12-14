@@ -26,6 +26,11 @@ from skills.param_resolver import LiteralStr
 # 依次尝试：utf-8-sig 顺手吃掉 BOM，gbk / cp936 覆盖中文版 Excel 导出，latin-1 兜底永不抛错
 _ENCODINGS = ("utf-8-sig", "utf-8", "gbk", "cp936", "latin-1")
 
+# Excel 工作簿魔数：把 .xlsx/.xls 改名成 .csv 不会变成 CSV，
+# latin-1 兜底会把二进制压缩包“解”出几十行乱码数据静默入库，必须在解码前拦下
+_XLSX_MAGIC = b"PK\x03\x04"
+_XLS_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
 # 与 param_resolver 里 {{var:(\w+)}} 的 \w 对齐：中文列名合法，- . 空格 等换成 _
 _ILLEGAL_IN_NAME = re.compile(r"[^\w]")
 
@@ -49,7 +54,20 @@ _CAST_ERROR_SAMPLE = 20
 
 
 def decode_csv_bytes(raw: bytes) -> Tuple[str, str]:
-    """解码 CSV 字节流，返回 (文本, 实际使用的编码名)。"""
+    """解码 CSV 字节流，返回 (文本, 实际使用的编码名)。
+
+    二进制文件（改名的 Excel 工作簿、UTF-16 导出等）抛 ValueError，
+    不能走 latin-1 兜底：那会把乱码当数据静默入库。
+    """
+    if raw.startswith(_XLSX_MAGIC):
+        raise ValueError("这是 Excel 工作簿（.xlsx），不是 CSV，改扩展名无效；"
+                         "请在 Excel/WPS 里「另存为 → CSV（逗号分隔）或 CSV UTF-8」后重新上传")
+    if raw.startswith(_XLS_MAGIC):
+        raise ValueError("这是老版 Excel 工作簿（.xls），不是 CSV；"
+                         "请在 Excel/WPS 里「另存为 → CSV（逗号分隔）或 CSV UTF-8」后重新上传")
+    if b"\x00" in raw[:4096]:
+        raise ValueError("文件含二进制内容，不是纯文本 CSV；"
+                         "若是「Unicode 文本」导出，请改存为 CSV UTF-8 后重新上传")
     for enc in _ENCODINGS:
         try:
             return raw.decode(enc), enc
@@ -277,8 +295,11 @@ def parse_csv_dataset(
     }
     """
     # 只剥 BOM 与开头空行；不能对整篇 strip()，否则 keep_spaces=True 时
-    # 最后一行数据的尾随空格会被吃掉，边界值用例就白测了
-    reader = csv.reader(io.StringIO(content.lstrip("\ufeff").lstrip("\r\n")))
+    # 最后一行数据的尾随空格会被吃掉，边界值用例就白测了。
+    # newline="" 必须给：StringIO 默认只按 \n 切行，Excel 导出的 CRLF 会在
+    # 引号包裹的多行单元格里残留 \r，csv 模块直接抛
+    # "new-line character seen in unquoted field"；交给 csv 自己识别行结束
+    reader = csv.reader(io.StringIO(content.lstrip("\ufeff").lstrip("\r\n"), newline=""))
     try:
         header = next(reader)
     except StopIteration:
