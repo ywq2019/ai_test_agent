@@ -1900,6 +1900,82 @@ async def _require_dataset_access(db: AsyncSession, ds, current_user: User, acti
     await check_workspace_member(db, ds.workspace_id, current_user, action)
 
 
+# ── 单测执行任务状态 ────────────────────────────────────────────────
+# 与生成任务同理：执行跑在 BackgroundTasks 里，切菜单不会中断它，
+# 但页面卸载会把 WS 关掉、进度全丢。留一份可查的状态，回到页面能接着看。
+_exec_tasks: dict[int, dict] = {}
+_EXEC_DONE_KEEP_SECS = 600    # 结束后保留 10 分钟，给回到页面的人补看结果
+_EXEC_STALE_SECS = 10 * 60    # running 但 10 分钟没任何进度 → 视为已死（单条请求最长也就几十秒）
+
+
+def _exec_task_start(project_id: int, total: int):
+    _exec_tasks[project_id] = {
+        "status": "running", "percent": 0, "stage": "任务已排队",
+        "current": 0, "total": total,
+        "results": None, "passed": 0, "failed": 0, "pass_rate": 0, "error": "",
+        "started_at": time.time(), "updated_at": time.time(), "finished_at": None,
+    }
+
+
+def _exec_task_update(project_id: int, **kw):
+    task = _exec_tasks.get(project_id)
+    if not task:
+        return
+    task.update(kw)
+    task["updated_at"] = time.time()
+
+
+def _exec_task_finish(project_id: int, status: str, **kw):
+    if kw.get("error"):
+        kw["error"] = str(kw["error"])[:300]
+    _exec_task_update(
+        project_id, status=status, finished_at=time.time(),
+        percent=100 if status == "done" else _exec_tasks.get(project_id, {}).get("percent", 0),
+        **kw,
+    )
+
+
+def _exec_task_view(project_id: int) -> Optional[dict]:
+    """对外快照：顺手清掉过期的已结束任务；running 卡死兜底判 failed。"""
+    task = _exec_tasks.get(project_id)
+    if not task:
+        return None
+    now = time.time()
+    if task["status"] == "running":
+        if now - task.get("updated_at", task["started_at"]) > _EXEC_STALE_SECS:
+            task.update(status="failed", error="任务超时未响应，可能已随进程中断", finished_at=now)
+        else:
+            return dict(task)
+    if task.get("finished_at") and now - task["finished_at"] > _EXEC_DONE_KEEP_SECS:
+        _exec_tasks.pop(project_id, None)
+        return None
+    return dict(task)
+
+
+def _exec_task_public(project_id: int) -> dict:
+    """/exec-status 的响应体：无任务回 idle，有任务则把时间戳换成已耗时。"""
+    task = _exec_task_view(project_id)
+    if not task:
+        return {"status": "idle"}
+    started = task.pop("started_at", None)
+    ended = task.pop("finished_at", None)
+    task.pop("updated_at", None)
+    task["elapsed_ms"] = int(((ended or time.time()) - started) * 1000) if started else 0
+    return task
+
+
+@router.get("/api-test/projects/{project_id}/exec-status")
+async def get_api_exec_status(
+    project_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    """执行任务状态：页面卸载会把 WS 关掉、进度全丢，回来靠这个接口接回现场。"""
+    proj = (await db.execute(select(ApiProject).where(ApiProject.id == project_id))).scalar_one_or_none()
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    await check_access(db, proj, current_user, "接口项目")
+    return _exec_task_public(project_id)
+
+
 @router.post("/api-test/projects/{project_id}/execute")
 async def execute_api_cases(
     project_id: int, data: dict, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db),
@@ -1952,6 +2028,9 @@ async def execute_api_cases(
     row_concurrency = max(1, min(int(data.get("row_concurrency") or 1), 10))
     project_name = proj.name
     username = current_user.username
+    # 执行前登记状态：切菜单再回来时靠 exec-status 把进度接回来
+    _exec_task_start(project_id, sum(
+        1 for seg in segments for c in seg[0] if c.get("enabled", True)))
 
     async def _bg():
         from skills.api_executor import api_executor
@@ -1964,7 +2043,11 @@ async def execute_api_cases(
             if not row_segments:
                 # 没有任何绑定数据集：保持旧单批语义（批次内共享变量）
                 async def progress_cb(p):
-                    await ws_manager.broadcast({"type": "api_exec_progress", **p}, client_id=ws_cid)
+                    pct = int((p.get("current") or 0) / (p.get("total") or 1) * 100)
+                    _exec_task_update(project_id, percent=pct, current=p.get("current") or 0,
+                                      total=p.get("total") or 0,
+                                      stage=f"{p.get('current')}/{p.get('total')} {p.get('case_name') or ''}")
+                    await ws_manager.broadcast({"type": "api_exec_progress", "project_id": project_id, **p}, client_id=ws_cid)
 
                 summary = await api_executor.execute_cases(
                     proj_dict, cases, progress_cb, custom_scripts=custom_scripts)
@@ -2002,6 +2085,7 @@ async def execute_api_cases(
                                 payload = dict(p)
                                 if _ri:
                                     payload["row"] = _ri
+                                _exec_task_update(project_id, stage=f"[{'前置' if p.get('type') == 'setup' else '重试'}] {p.get('label') or p.get('case_name') or ''}")
                             else:
                                 done += 1
                                 label = p.get("case_name") or ""
@@ -2013,7 +2097,9 @@ async def execute_api_cases(
                                     "progress": int(done / total_units * 100) if total_units else 100,
                                     "case_name": label, "status": p.get("status"),
                                 }
-                            await ws_manager.broadcast(payload, client_id=ws_cid)
+                                _exec_task_update(project_id, percent=payload["progress"],
+                                                  current=done, stage=f"{done}/{total_units} {label}")
+                            await ws_manager.broadcast({**payload, "project_id": project_id}, client_id=ws_cid)
 
                         summary = await api_executor.execute_cases(
                             proj_dict, seg_cases,
@@ -2081,8 +2167,10 @@ async def execute_api_cases(
                 await s.commit()
                 await s.refresh(report)
 
+            _exec_task_finish(project_id, "done", results=all_results,
+                              passed=passed, failed=failed, pass_rate=pass_rate)
             await ws_manager.broadcast(
-                {"type": "api_exec_done", "report_id": report.id,
+                {"type": "api_exec_done", "report_id": report.id, "project_id": project_id,
                  "total": total, "passed": passed, "failed": failed,
                  "pass_rate": pass_rate, "results": all_results,
                  "summary": report_summary},
@@ -2106,15 +2194,17 @@ async def execute_api_cases(
         except Exception as e:
             # 任何异常都必须通知前端结束"执行中"状态，避免页面永久卡住
             logger.error(f"[exec] 接口测试执行异常: {e}", exc_info=True)
+            _exec_task_finish(project_id, "failed", error=f"{type(e).__name__}: {e}"[:300])
             try:
                 await ws_manager.broadcast(
-                    {"type": "api_exec_error", "message": f"执行异常: {e}"},
+                    {"type": "api_exec_error", "project_id": project_id, "message": f"执行异常: {e}"},
                     client_id=ws_cid,
                 )
             except Exception:
                 pass
 
     background_tasks.add_task(_bg)
+    # hint 只给关键数字：链名拼接会让横幅长到横跨整屏，接口链明细界面提示框/报告里都有
     hint = "执行任务已启动"
     if row_segments:
         parts = []
@@ -2125,15 +2215,15 @@ async def execute_api_cases(
                 continue
             seen_roots.add(root.get("id"))
             ds = datasets[ds_id]
-            part = f"「{root.get('name')}」绑定数据集「{ds['name']}」共 {len(ds['rows'])} 行，将按行遍历"
+            part = f"「{ds['name']}」{len(ds['rows'])} 行"
             if len(seg_cases) > 1:
-                part += f"（已联动下游：{' → '.join(c.get('name') or '' for c in seg_cases)}，变量行内接力）"
+                part += f" × {len(seg_cases)} 接口整链"
             if row_concurrency > 1:
-                part += f"，行间并行（并发 {row_concurrency}）"
+                part += f"，行间并发 {row_concurrency}"
             if ds.get("cap_note"):
                 part += f"（{ds['cap_note']}）"
             parts.append(part)
-        hint += "；" + "；".join(parts)
+        hint += "：" + "；".join(parts)
     return {"message": hint, "project_id": project_id, "ws_client_id": f"api_exec_{project_id}"}
 
 

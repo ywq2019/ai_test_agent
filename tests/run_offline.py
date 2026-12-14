@@ -62,6 +62,8 @@ DEFAULT_MODULES = [
     "test_exec_order",
     "test_exec_segments",
     "test_gen_task_state",
+    "test_exec_task_state",
+    "test_plan_exec_sync",
     "test_ai_case_cancel",
     "test_pro_max_prompt",
     "test_prompt_template_braces",

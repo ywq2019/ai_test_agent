@@ -185,6 +185,8 @@ export const apiTestApi = {
   codeAnalyze: (projectId, data) => api.post(`/api-test/projects/${projectId}/code-analyze`, data, { timeout: 180000 }),
   saveAnalyzeCases: (projectId, data) => api.post(`/api-test/projects/${projectId}/code-analyze/save-cases`, data),
   executeCases: (projectId, data) => api.post(`/api-test/projects/${projectId}/execute`, data, { timeout: 600000 }),
+  // 执行任务状态：切菜单会把本页卸载、WS 一起关掉，回来靠它把进度与结果接回来
+  execStatus: (projectId) => api.get(`/api-test/projects/${projectId}/exec-status`),
   startLoad: (projectId, data) => api.post(`/api-test/projects/${projectId}/load`, data, { timeout: 30000 }),
   stopLoad: () => api.post('/api-test/load/stop'),
   listReports: (projectId) => api.get(`/api-test/projects/${projectId}/reports`),

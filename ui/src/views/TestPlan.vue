@@ -53,6 +53,21 @@
               type="warning" :icon="RefreshRight"
               @click="runPlan(true)"
             >强制重跑</el-button>
+            <!-- 行间并发只对手动执行生效；定时 / CI 触发后端保持串行 -->
+            <el-tooltip v-if="hasDataSteps" placement="top"
+              content="每行数据一条完整依赖链（链内步骤按依赖顺序串跑、变量行内接力），行与行按此并发数并行；仅手动执行生效，定时 / CI 触发保持串行">
+              <div class="row-conc-picker">
+                <span class="rc-label">行间并发</span>
+                <el-select v-model="rowConcurrency" size="small" style="width:92px" :disabled="running">
+                  <el-option :value="1" label="1（串行）" />
+                  <el-option :value="2" label="2" />
+                  <el-option :value="3" label="3" />
+                  <el-option :value="5" label="5" />
+                  <el-option :value="8" label="8" />
+                  <el-option :value="10" label="10" />
+                </el-select>
+              </div>
+            </el-tooltip>
             <el-button :icon="Edit" @click="openEditDialog">编辑</el-button>
             <el-button type="danger" :icon="Delete" @click="deletePlan">删除</el-button>
             <span class="toolbar-sep"></span>
@@ -76,9 +91,9 @@
                 <span class="exec-meta-steps">
                   {{ execDoneCount }}&nbsp;/&nbsp;{{ execTotalCount }}&nbsp;步
                 </span>
-                <!-- 绑了数据集时 ✓/✗ 按数据行计数，不标出总行数会被误读成“步数对不上” -->
+                <!-- 绑了数据集时 ✓/✗ 按执行次数计数（每行 × 链内步骤），不标出总数会被误读成“步数对不上” -->
                 <span v-if="execRunTotal > execTotalCount" class="exec-meta-steps" style="color:#909399">
-                  （共 {{ execRunTotal }} 行数据）
+                  （共 {{ execRunTotal }} 次执行）
                 </span>
                 <el-tag type="success" size="small" effect="dark">✓ {{ executionProgress.passed }}</el-tag>
                 <el-tag type="danger"  size="small" effect="dark">✗ {{ executionProgress.failed }}</el-tag>
@@ -660,15 +675,91 @@
           </div>
         </transition>
 
-        <!-- ── 共享变量快照 ── -->
-        <el-collapse class="mb-16">
-          <el-collapse-item :title="`共享变量快照（${Object.keys(reportDetail.var_snapshot || {}).length} 个）`" name="vars">
-            <el-table :data="varSnapshotRows(reportDetail.var_snapshot)" size="small" border>
-              <el-table-column label="变量名" prop="name" width="180" />
-              <el-table-column label="值" prop="value" show-overflow-tooltip />
-            </el-table>
-          </el-collapse-item>
-        </el-collapse>
+        <!-- ── 参数 ↔ 结果对照（CSV 传参时才有数据行，与接口测试报告同款） ── -->
+        <div v-if="reportRowGroups.length" class="mb-16">
+          <div style="font-weight:600;margin:4px 0 8px;font-size:13px">
+            参数 ↔ 结果对照
+            <span style="margin-left:8px;font-weight:normal;color:#909399;font-size:12px">
+              每行数据与该行执行链的结果一一对应，展开看每步的响应与提取变量
+            </span>
+          </div>
+          <div v-if="reportRowChain.length" style="margin-bottom:8px;font-size:12px;color:#606266">
+            行内执行顺序：
+            <el-tag v-for="(n, i) in reportRowChain" :key="i" size="small" type="info"
+              style="margin-right:4px">{{ i + 1 }}. {{ n }}</el-tag>
+          </div>
+          <el-table :data="reportRowGroups" size="small" max-height="420" stripe
+            :row-key="(g) => `${reportDetail.id}_row_${g.dataset_id ?? ''}_${g.row_index}`">
+            <el-table-column type="expand">
+              <template #default="{ row }">
+                <el-table :data="row.results" size="small" border>
+                  <el-table-column type="index" label="序" width="46" align="center" />
+                  <el-table-column prop="case_name" label="用例" min-width="160" show-overflow-tooltip />
+                  <el-table-column prop="status_code" label="状态码" width="70" align="center" />
+                  <el-table-column prop="duration_ms" label="耗时ms" width="76" align="right" />
+                  <el-table-column label="结果" width="64" align="center">
+                    <template #default="{ row: r }">
+                      <el-tag :type="r.status === 'passed' ? 'success' : r.status === 'skipped' ? 'info' : 'danger'" size="small">
+                        {{ r.status === 'passed' ? '通过' : r.status === 'skipped' ? '跳过' : '失败' }}
+                      </el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="断言" min-width="200">
+                    <template #default="{ row: r }">
+                      <template v-if="(r.assertions || []).length">
+                        <div v-for="(a, ai) in r.assertions" :key="ai"
+                          class="cmp-assert-line" :class="a.passed === false ? 'as-bad' : 'as-ok'">
+                          {{ a.passed === false ? '✗' : '✓' }} {{ assertionText(a) }}
+                        </div>
+                      </template>
+                      <span v-else style="color:#c0c4cc">—</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="提取变量" min-width="140">
+                    <template #default="{ row: r }">{{ cmpClip(cmpVarsText(r.extracted_vars)) }}</template>
+                  </el-table-column>
+                  <el-table-column label="响应预览" width="90" align="center">
+                    <template #default="{ row: r }">
+                      <el-button v-if="r.response_preview" size="small" text type="primary"
+                        @click="openCmpPreview(r.case_name, r.response_preview)">查看</el-button>
+                      <span v-else style="color:#c0c4cc">—</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="error" label="错误" min-width="140" show-overflow-tooltip />
+                </el-table>
+                <!-- 行变量：并行时共享池同名变量互相覆盖，每行自己的变量在这里看 -->
+                <div v-if="Object.keys(cmpRowVars(row)).length" class="cmp-rowvars">
+                  <span class="cmp-rowvars-label">本行变量（行内接力后的最终值，点击看完整内容）：</span>
+                  <el-tag v-for="(v, k) in cmpRowVars(row)" :key="k" type="info" size="small"
+                    class="mr-4 cmp-var-tag" @click="openCmpPreview(k, cmpPretty(v))">
+                    {{ k }} = {{ cmpClip(v, 60) }}
+                  </el-tag>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="数据行" width="70" align="center">
+              <template #default="{ row }">
+                <span style="display:inline-block;padding:0 6px;border-radius:9px;background:#ecf5ff;color:#409eff;font-size:11px;font-weight:600;line-height:18px">#{{ row.row_index }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column v-for="col in reportParamColumns" :key="col"
+              :label="col" min-width="110" show-overflow-tooltip>
+              <template #default="{ row }">{{ cmpCellText(row.params[col]) }}</template>
+            </el-table-column>
+            <el-table-column label="结果对应（执行顺序）" min-width="260">
+              <template #default="{ row }">
+                <el-tag v-for="(r, i) in row.results" :key="i"
+                  :type="r.status === 'passed' ? 'success' : r.status === 'skipped' ? 'info' : 'danger'" size="small"
+                  style="margin:0 4px 2px 0">{{ i + 1 }}.{{ r.case_name }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="通过/总" width="76" align="center">
+              <template #default="{ row }">
+                {{ row.results.filter(r => r.status === 'passed').length }}/{{ row.results.length }}
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
 
         <!-- ── 步骤明细 ── -->
         <el-timeline>
@@ -739,6 +830,16 @@
       </div>
       <el-skeleton v-else :rows="10" animated />
     </el-drawer>
+
+    <!-- 对照模块的响应/长变量预览：格式化弹窗，避免大段 JSON 平铺在表格里 -->
+    <el-dialog v-model="cmpPreviewVisible" :title="cmpPreviewTitle" width="720px" append-to-body destroy-on-close>
+      <div class="sp-bar">
+        <el-button size="small" text class="sp-copy" @click="copyResponseText(cmpPreviewText)">
+          <el-icon><CopyDocument /></el-icon> 复制
+        </el-button>
+      </div>
+      <pre class="response-preview-code" v-html="formatResponsePreview(cmpPreviewText)"></pre>
+    </el-dialog>
     </template>
   </div>
 </template>
@@ -755,7 +856,7 @@ import { useWorkspaceStore } from '../stores/workspace'
 import { useAuthStore } from '../stores/auth'
 import WorkspaceRequired from '../components/WorkspaceRequired.vue'
 import { useWebSocket } from '../composables/useWebSocket'
-import { formatResponsePreview, isJsonResponse } from './ApiTest/resultFormat'
+import { formatResponsePreview, isJsonResponse, assertionText } from './ApiTest/resultFormat'
 
 const wsStore = useWorkspaceStore()
 const auth = useAuthStore()
@@ -942,6 +1043,9 @@ let runningTimer = null   // 超时兜底定时器
 // 步骤日志（执行面板）
 const stepLogs = ref([])   // [{stepNum, case_name, status, duration_ms, method, status_code, error, rowDone, rowTotal, failedRows}]
 
+// 手动执行的行间并发数（默认 3）；定时 / CI 不走这里，后端永远串行
+const rowConcurrency = ref(3)
+
 // 可引用的数据集（属于当前空间，跨项目可用）
 const datasets = ref([])
 const datasetsLoaded = ref(false)
@@ -998,8 +1102,73 @@ const reportDetails = computed(() => asList(reportDetail.value?.details))
 const reportStepCount = computed(() => new Set(reportDetails.value.map(d => d.step)).size)
 const reportRunCount = computed(() => reportDetails.value.length)
 
+// 参数 ↔ 结果对照：按数据行（dataset_id + row_index）分组，首现序即执行序；
+// 组内 details 保持后端「行×链」拉平的执行顺序；无 CSV 行时整块不显示
+const reportRowGroups = computed(() => {
+  const groups = []
+  const map = new Map()
+  for (const d of reportDetails.value) {
+    if (!d.row_index) continue
+    const key = `${d.dataset_id ?? ''}_${d.row_index}`
+    let g = map.get(key)
+    if (!g) {
+      g = { row_index: d.row_index, dataset_id: d.dataset_id, params: d._csv_row || {}, results: [] }
+      map.set(key, g)
+      groups.push(g)
+    }
+    g.results.push(d)
+  }
+  return groups
+})
+// 计划报告没有 summary.columns，参数列取各行 _csv_row 键的并集（按首现序）
+const reportParamColumns = computed(() => {
+  const cols = []
+  for (const g of reportRowGroups.value)
+    for (const k of Object.keys(g.params))
+      if (!cols.includes(k)) cols.push(k)
+  return cols
+})
+// 行内执行顺序：取首组的用例名序列（每行跑的是同一条链，顺序一致）
+const reportRowChain = computed(() => (reportRowGroups.value[0]?.results || []).map(r => r.case_name))
+
+function cmpCellText(v) {
+  if (v === null || v === undefined || v === '') return '—'
+  if (typeof v === 'object') return JSON.stringify(v)
+  return String(v)
+}
+function cmpVarsText(vars) {
+  return Object.entries(vars || {}).map(([k, v]) => `${k}=${cmpCellText(v)}`).join('、') || '—'
+}
+
+// 长文本截断：响应预览/变量值可能是大段 JSON，表格里只放截断文本，点击弹窗看全量
+function cmpClip(v, n = 120) {
+  const s = typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')
+  return s.length > n ? s.slice(0, n) + '…' : s
+}
+// 弹窗里尝试把字符串化 JSON 格式化，可读性更好
+function cmpPretty(v) {
+  const s = typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v ?? '')
+  try { return JSON.stringify(JSON.parse(s), null, 2) } catch { return s }
+}
+// 本行变量：按执行顺序聚合该行各步 extracted_vars（后覆盖前，与行内接力语义一致）
+function cmpRowVars(g) {
+  return g.results.reduce((m, r) => Object.assign(m, r.extracted_vars || {}), {})
+}
+const cmpPreviewVisible = ref(false)
+const cmpPreviewTitle = ref('')
+const cmpPreviewText = ref('')
+function openCmpPreview(title, text) {
+  cmpPreviewTitle.value = title || '响应预览'
+  cmpPreviewText.value = text || ''
+  cmpPreviewVisible.value = true
+}
+
 const execRunTotal = computed(
   () => stepLogs.value.reduce((n, l) => n + (l.rowTotal || 1), 0))
+
+// 有绑数据集（含用例默认数据集）的启用步骤才显示并发下拉，纯单行计划用不上
+const hasDataSteps = computed(() =>
+  (activePlan.value?.steps || []).some(s => s.enabled && (s.dataset_id || s.case_dataset_id)))
 
 // 新建/编辑对话框
 const planDialogVisible = ref(false)
@@ -1109,9 +1278,6 @@ function formatDate(d) {
   const utc = /[Z+]/.test(d) ? d : d + 'Z'
   return new Date(utc).toLocaleString('zh-CN', { hour12: false })
 }
-function varSnapshotRows(snap) {
-  return Object.entries(snap || {}).map(([name, value]) => ({ name, value }))
-}
 
 // 报告卡片样式
 function rcClass(row) {
@@ -1160,6 +1326,8 @@ async function selectPlan(id) {
   await loadPlanDetail(id)
   await loadPlanReports(id)
   activeTab.value = 'steps'
+  // 切菜单再回来时执行可能还在跑：靠 exec-status 把进度接回来
+  resumePlanExec(id)
 }
 
 async function loadPlanDetail(id) {
@@ -1338,6 +1506,7 @@ function startRunningTimer() {
   runningTimer = setTimeout(() => {
     if (running.value) {
       running.value = false
+      stopPlanPoll()
       ElMessage.warning('执行超时（10分钟），已自动停止等待。请检查后端日志。')
       loadPlans()
       if (activePlanId.value) loadPlanDetail(activePlanId.value)
@@ -1352,6 +1521,7 @@ function clearRunningTimer() {
 function forceResetRunning() {
   running.value = false
   clearRunningTimer()
+  stopPlanPoll()
   executionProgress.value = { current: 0, total: 0, currentName: '', failed: 0, passed: 0 }
   stepLogs.value.forEach(l => {
     if (l.status === 'running' || l.status === 'pending') {
@@ -1364,8 +1534,125 @@ function forceResetRunning() {
   if (activePlanId.value) loadPlanDetail(activePlanId.value)
 }
 
+// ── 执行进度恢复（切菜单回来接着看）──────────────────────────────────────
+// 与单测执行同理：后端留了一份状态快照，回到页面查 exec-status；
+// running 则重建面板并 2 秒轮询，轮询期间以快照为准（WS 步骤消息忽略，防双计数）。
+const PLAN_POLL_MS = 2000
+let _planPollTimer = null
+let planPollActive = false
+
+function stopPlanPoll() {
+  if (_planPollTimer) { clearInterval(_planPollTimer); _planPollTimer = null }
+  planPollActive = false
+}
+
+// 用后端快照重建监控面板（字段与 WS 聚合后的 stepLogs 同构）
+function applyPlanSnapshot(s) {
+  running.value = true
+  stepLogs.value = (s.steps || []).map(st => ({ ...st }))
+  executionProgress.value = {
+    current: s.done_runs || 0,
+    total: s.total_runs || 0,
+    currentName: s.current_name || '',
+    passed: s.passed || 0,
+    failed: s.failed || 0,
+  }
+}
+
+// WS plan_done 与轮询完成两条路径收拢到这里；running 守卫保证幂等，
+// 强制停止 / 超时后迟到的完成消息静默忽略（用户已明确停止等待）
+function finishPlanExec(summary, notify = true) {
+  if (!running.value) return
+  running.value = false
+  clearRunningTimer()
+  stopPlanPoll()
+  executionProgress.value.current = summary.total ?? executionProgress.value.total
+  executionProgress.value.total = summary.total ?? executionProgress.value.total
+  executionProgress.value.currentName = ''
+  stepLogs.value.forEach(l => {
+    if (l.status === 'pending' || l.status === 'running') {
+      l.status = 'skipped'
+      l.rowDone = l.rowTotal || 1
+    }
+  })
+  if (notify) {
+    if (summary.aborted) {
+      ElMessage.error('执行异常中断：' + (summary.error || '请检查后端日志'))
+    } else {
+      const ok = summary.status === 'passed'
+      ElMessage[ok ? 'success' : 'error'](
+        `执行完成：${summary.passed}/${summary.total} 通过，通过率 ${summary.pass_rate}%`)
+    }
+  }
+  loadPlans()
+  if (activePlanId.value) {
+    loadPlanDetail(activePlanId.value)
+    loadPlanReports(activePlanId.value)
+  }
+}
+
+function startPlanPoll(pid) {
+  stopPlanPoll()
+  planPollActive = true
+  _planPollTimer = setInterval(async () => {
+    if (activePlanId.value !== pid) { stopPlanPoll(); return }
+    let s
+    try {
+      s = await api.get(`/test-plans/${pid}/exec-status`)
+    } catch { return }   // 网络抖动忽略，下一轮再试
+    if (activePlanId.value !== pid) { stopPlanPoll(); return }
+    if (s.status === 'running') {
+      applyPlanSnapshot(s)
+    } else if (s.status === 'done' || s.status === 'failed') {
+      // 先把面板对齐到最终快照再走统一完成出口，最后一步才不会误标 skipped
+      applyPlanSnapshot(s)
+      finishPlanExec({
+        total: s.total ?? s.total_runs ?? 0,
+        passed: s.passed ?? 0, failed: s.failed ?? 0, pass_rate: s.pass_rate ?? 0,
+        status: s.result_status || (s.failed ? 'failed' : 'passed'),
+        aborted: s.status === 'failed', error: s.error,
+      })
+    } else {
+      // idle：快照已被清理（服务重启 / 保留期过），停止等待
+      stopPlanPoll()
+      running.value = false
+      clearRunningTimer()
+      ElMessage.warning('执行状态已丢失（服务可能重启过），请刷新查看结果或强制重跑')
+      loadPlans()
+      loadPlanDetail(pid)
+      loadPlanReports(pid)
+    }
+  }, PLAN_POLL_MS)
+}
+
+async function resumePlanExec(pid) {
+  stopPlanPoll()
+  if (!pid) return
+  let s
+  try {
+    s = await api.get(`/test-plans/${pid}/exec-status`)
+  } catch { return }
+  if (activePlanId.value !== pid) return
+  if (s.status === 'running') {
+    applyPlanSnapshot(s)
+    startRunningTimer()
+    startPlanPoll(pid)
+  } else if (s.status === 'done' || s.status === 'failed') {
+    // 离开期间跑完了：静默把面板补到终态并刷新报告，不弹提示
+    applyPlanSnapshot(s)
+    finishPlanExec({
+      total: s.total ?? s.total_runs ?? 0,
+      passed: s.passed ?? 0, failed: s.failed ?? 0, pass_rate: s.pass_rate ?? 0,
+      status: s.result_status || (s.failed ? 'failed' : 'passed'),
+      aborted: s.status === 'failed', error: s.error,
+    }, false)
+  }
+  // idle：没有执行记录，保持步骤表
+}
+
 async function runPlan(force = false) {
   if (running.value && !force) return
+  stopPlanPoll()   // 强制重跑先停掉旧的恢复轮询，免得上一轮快照干扰新执行
   running.value = true
   executionProgress.value = {
     current: 0,
@@ -1395,7 +1682,7 @@ async function runPlan(force = false) {
   startRunningTimer()
   try {
     const url = `/test-plans/${activePlanId.value}/run${force ? '?force=true' : ''}`
-    await api.post(url)
+    await api.post(url, { row_concurrency: rowConcurrency.value })
     // 结果通过 WebSocket 推送
   } catch (e) {
     const detail = e?.response?.data?.detail || '启动执行失败'
@@ -1478,6 +1765,8 @@ watch(planWsConnected, (val) => {
 })
 
 function handleWsMessage(msg) {
+  // 轮询恢复期间以服务端快照为准，WS 消息再累加就会双计数
+  if (planPollActive && ['plan_step_start', 'plan_step_done', 'plan_done'].includes(msg.type)) return
   if (msg.type === 'plan_step_start' && msg.plan_id === activePlanId.value) {
     executionProgress.value.current = msg.step
     executionProgress.value.total = msg.total
@@ -1518,26 +1807,8 @@ function handleWsMessage(msg) {
     else executionProgress.value.passed++
   }
   if (msg.type === 'plan_done' && msg.plan_id === activePlanId.value) {
-    running.value = false
-    clearRunningTimer()
-    // 每行都会回一条 done，总数取总执行次数而不是步数
-    executionProgress.value.current = msg.total
-    executionProgress.value.total = msg.total
-    executionProgress.value.currentName = ''
-    // 将所有仍在 pending/running 的步骤标记为 skipped
-    stepLogs.value.forEach(l => {
-      if (l.status === 'pending' || l.status === 'running') {
-        l.status = 'skipped'
-        l.rowDone = l.rowTotal || 1
-      }
-    })
-    const ok = msg.status === 'passed'
-    ElMessage[ok ? 'success' : 'error'](
-      `执行完成：${msg.passed}/${msg.total} 通过，通过率 ${msg.pass_rate}%`
-    )
-    loadPlans()
-    loadPlanDetail(activePlanId.value)
-    loadPlanReports(activePlanId.value)
+    // 每行都会回一条 done，总数取总执行次数而不是步数；统一走幂等完成出口
+    finishPlanExec(msg)
   }
 }
 
@@ -1554,6 +1825,7 @@ onUnmounted(() => {
   clearTimeout(wsRetryTimer)
   wsRetryTimer = null
   clearRunningTimer()
+  stopPlanPoll()
 })
 
 </script>
@@ -1671,6 +1943,8 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 .toolbar-sep { flex: 1; }
+.row-conc-picker { display: inline-flex; align-items: center; gap: 6px; }
+.row-conc-picker .rc-label { font-size: 12px; color: #909399; white-space: nowrap; }
 
 .exec-panel {
   margin-bottom: 12px;
@@ -2105,6 +2379,14 @@ onUnmounted(() => {
   gap: 4px;
   margin: 6px 0;
 }
+
+/* 对照模块：本行变量汇总（点击 tag 弹窗看完整值） */
+.cmp-rowvars { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.cmp-rowvars-label { font-size: 12px; color: #909399; }
+.cmp-var-tag { cursor: pointer; }
+.cmp-assert-line { line-height: 1.7; word-break: break-all; font-size: 12px; }
+.cmp-assert-line.as-ok { color: #389e0d; }
+.cmp-assert-line.as-bad { color: #cf1322; }
 
 .response-preview {
   font-size: 12px;

@@ -1042,6 +1042,10 @@ class ApiExecutor:
         """宽松比较：先精确匹配，再尝试字符串/数值转换，兼容 UI 字符串输入与 JSON 数值/布尔的比较。"""
         if actual == expected:
             return True
+        # 布尔与字符串大小写不敏感：UI 期望填 "true"/"false"，JSON 实际是 True/False，
+        # str(True)="True" 直接比会误判失败（与轮询条件的 bool 口径一致）
+        if isinstance(actual, bool) or isinstance(expected, bool):
+            return str(actual).lower() == str(expected).lower()
         # 字符串化比较（覆盖 0 == "0"、True == "True" 等场景）
         if str(actual) == str(expected):
             return True
@@ -1075,11 +1079,20 @@ class ApiExecutor:
         return str(actual) == str(expect)
 
     def _jsonpath_get(self, data: Any, path: str) -> Any:
+        import json as _json
         parts = path.lstrip("$").lstrip(".").split(".")
         cur = data
         for part in parts:
             if not part:
                 continue
+            # 字符串化 JSON（异步任务结果常把 JSON 塞在 content 字符串里）：
+            # 仅在需要继续下钻时才解包，$.result.content 本身仍返回原字符串，
+            # 变量提取语义不变；非 JSON 字符串保持原 TypeError 路径不存在语义
+            if isinstance(cur, str):
+                try:
+                    cur = _json.loads(cur)
+                except (ValueError, TypeError):
+                    raise TypeError(f"字符串节点无法下钻 {part}")
             if "[" in part:
                 key, idx = part.split("[", 1)
                 idx = int(idx.rstrip("]"))

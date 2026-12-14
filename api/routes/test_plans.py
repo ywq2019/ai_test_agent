@@ -2,6 +2,9 @@
 测试计划路由
   - /test-plans/*
 """
+import asyncio
+import time
+
 from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
@@ -17,10 +20,162 @@ from api.websocket_manager import ws_manager
 from tools.alerter import fire_alert
 # 辅助函数由 api_test.py 提供（避免重复定义）
 from api.routes.api_test import (
-    _plan_dict, _step_dict, _plan_report_dict, _md_to_html,
+    _plan_dict, _step_dict, _plan_report_dict, _md_to_html, _run_exec_blocks,
 )
 
 router = APIRouter()
+
+
+# ── 计划执行任务状态 ────────────────────────────────────────────────
+# 与单测执行同理：执行跑在 BackgroundTasks 里，切菜单不会中断它，
+# 但页面卸载会把 WS 关掉、进度全丢。留一份可查的状态，回到页面能接着看。
+_plan_exec_tasks: dict[int, dict] = {}
+_PLAN_DONE_KEEP_SECS = 600     # 结束后保留 10 分钟，给回到页面的人补看进度
+_PLAN_STALE_SECS = 15 * 60     # running 但 15 分钟没任何进度 → 视为已死（单步含轮询最长也就分钟级）
+
+
+def _plan_task_start(plan_id: int, total_steps: int, total_runs: int, steps_meta: list):
+    _plan_exec_tasks[plan_id] = {
+        "status": "running", "percent": 0,
+        "total_steps": total_steps, "total_runs": total_runs,
+        "done_runs": 0, "passed": 0, "failed": 0, "current_name": "",
+        # 步骤级快照：前端回来时按它重建 stepLogs，字段与 WS 消息聚合后的日志同构
+        "steps": [{"stepNum": i + 1, "case_name": m.get("case_name", ""),
+                   "status": "pending", "duration_ms": 0, "method": "", "status_code": None,
+                   "error": "", "rowTotal": m.get("row_total", 1), "rowDone": 0, "failedRows": 0}
+                  for i, m in enumerate(steps_meta)],
+        "started_at": time.time(), "updated_at": time.time(), "finished_at": None,
+    }
+
+
+def _plan_task_update(plan_id: int, **kw):
+    task = _plan_exec_tasks.get(plan_id)
+    if not task:
+        return
+    task.update(kw)
+    task["updated_at"] = time.time()
+
+
+def _plan_task_step(plan_id: int, step_num: int, **kw):
+    """更新某一步的快照（step_num 从 1 起）；任务已被清掉时静默跳过。"""
+    task = _plan_exec_tasks.get(plan_id)
+    if not task:
+        return
+    for s in task["steps"]:
+        if s["stepNum"] == step_num:
+            s.update(kw)
+            break
+    task["updated_at"] = time.time()
+
+
+def _plan_task_finish(plan_id: int, status: str, **kw):
+    # error 截断与单测执行同口径：异常堆栈可能很长，快照只留可读的前 300 字
+    if kw.get("error"):
+        kw["error"] = str(kw["error"])[:300]
+    _plan_task_update(plan_id, status=status, percent=100 if status == "done" else
+                      _plan_exec_tasks.get(plan_id, {}).get("percent", 0),
+                      finished_at=time.time(), **kw)
+
+
+def _plan_task_view(plan_id: int) -> Optional[dict]:
+    """对外快照：顺手清掉过期的已结束任务；running 卡死兜底判 failed。"""
+    task = _plan_exec_tasks.get(plan_id)
+    if not task:
+        return None
+    now = time.time()
+    if task["status"] == "running":
+        if now - task.get("updated_at", task["started_at"]) > _PLAN_STALE_SECS:
+            task.update(status="failed", finished_at=now,
+                        error="执行超时未响应，已自动判定失败")
+        else:
+            return {**task, "steps": [dict(s) for s in task["steps"]]}
+    if task.get("finished_at") and now - task["finished_at"] > _PLAN_DONE_KEEP_SECS:
+        _plan_exec_tasks.pop(plan_id, None)
+        return None
+    return {**task, "steps": [dict(s) for s in task["steps"]]}
+
+
+@router.get("/test-plans/{plan_id}/exec-status")
+async def get_plan_exec_status(
+    plan_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user),
+):
+    """计划执行状态：页面卸载会把 WS 关掉、进度全丢，回来靠这个接口接回现场。"""
+    plan = (await db.execute(select(TestPlan).where(TestPlan.id == plan_id))).scalar_one_or_none()
+    if not plan:
+        raise HTTPException(status_code=404, detail="测试计划不存在")
+    await check_access(db, plan, current_user, "测试计划")
+    task = _plan_task_view(plan_id)
+    return dict(task) if task else {"status": "idle"}
+
+
+def _build_plan_segments(steps_plain: list, cases_plain: dict) -> list:
+    """把计划步骤拆成执行段（与单测执行 _build_exec_segments 同构）。
+
+    绑了数据集的步骤原地按行展开：后面有依赖关系的步骤（前置引用链内用例，
+    或请求 / 断言里 {{var:x}} 消费链内提取的局部变量）收进链，每行整链串跑、
+    变量行内接力；连续未绑定的步骤合并成一段保留批次共享变量旧语义。
+    链只向后收（步骤顺序即前置顺序），被收进链的步骤自身数据集不再展开。
+
+    返回 [(步骤下标链, row_or_None, dataset_id_or_None), ...]，段序即执行序；
+    用例已删 / 数据集空行时回退普通步骤单跑，不让绑定配置把执行搞挂。
+    """
+    import re as _re
+    from skills.api_executor import _case_var_refs, _case_local_extracts
+
+    def _step_var_refs(case):
+        # 除请求引用外还要扫断言期望值 / 时限：“-校验”类步骤往往只在断言里
+        # 消费上游变量，不扫会漏成普通段只跑一遍、拿最后一行漏的变量
+        refs = _case_var_refs(case)
+        for a in (case.get("assertions") or []):
+            if not isinstance(a, dict):
+                continue
+            for key in ("expected", "max_ms"):
+                v = a.get(key)
+                if isinstance(v, str) and "{{" in v:
+                    refs |= set(_re.findall(r"\{\{var:(\w+)\}\}", v))
+        return refs
+
+    n = len(steps_plain)
+    consumed, segments, plain = set(), [], []
+
+    def _flush():
+        if plain:
+            segments.append((list(plain), None, None))
+            plain.clear()
+
+    for i, st in enumerate(steps_plain):
+        if i in consumed:
+            continue
+        case = cases_plain.get(st["case_id"])
+        rows = st.get("rows") or []
+        if case is None or not rows:
+            plain.append(i)
+            continue
+        _flush()
+        chain, chain_case_ids, chain_vars = [i], {st["case_id"]}, _case_local_extracts(case)
+        while True:
+            added = False
+            for j in range(i + 1, n):
+                if j in consumed or j in chain:
+                    continue
+                cj = cases_plain.get(steps_plain[j]["case_id"])
+                if cj is None:
+                    continue
+                refs = {sc.get("case_id") for sc in (cj.get("setup_cases") or [])
+                        if isinstance(sc, dict)}
+                if refs & chain_case_ids or _step_var_refs(cj) & chain_vars:
+                    chain.append(j)
+                    chain_case_ids.add(steps_plain[j]["case_id"])
+                    chain_vars |= _case_local_extracts(cj)
+                    added = True
+            if not added:
+                break
+        consumed.update(chain)
+        for row in rows:
+            segments.append((list(chain), row, st.get("dataset_id")))
+    _flush()
+    return segments
+
 
 @router.get("/test-plans")
 async def list_test_plans(workspace_id: int = None, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
@@ -239,6 +394,7 @@ async def delete_plan_step(
 @router.post("/test-plans/{plan_id}/run")
 async def run_test_plan(
     plan_id: int, background_tasks: BackgroundTasks,
+    data: Optional[dict] = None,
     db: AsyncSession = Depends(get_db), force: bool = False,
     current_user: User = Depends(get_current_user),
 ):
@@ -252,7 +408,10 @@ async def run_test_plan(
     plan.status = "running"
     plan.updated_at = _dt.utcnow()
     await db.commit()
-    background_tasks.add_task(_execute_plan_bg, plan_id, executed_by=current_user.username)
+    # 行间并发只对手动执行开放：定时 / CI 无人值守，保持串行不改变既有行为
+    row_concurrency = max(1, min(int((data or {}).get("row_concurrency") or 1), 10))
+    background_tasks.add_task(_execute_plan_bg, plan_id, executed_by=current_user.username,
+                              row_concurrency=row_concurrency)
     return {"message": "测试计划已开始执行", "plan_id": plan_id}
 
 
@@ -592,9 +751,11 @@ async def _notify_plan(event: str, notify_cfg: Optional[dict], **card_kwargs) ->
     )
 
 
-async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, executed_by: str = ""):
-    """后台执行测试计划：顺序执行 + 共享 var_store + 步骤级报告。
+async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, executed_by: str = "",
+                           row_concurrency: int = 1):
+    """后台执行测试计划：与单测执行同构的段/链模型 + 共享 var_store + 步骤级报告。
     callback_url：可选，执行完成后向该 URL 发送 POST 回调（用于 CI/CD 流水线状态通知）。
+    row_concurrency：行间（整链）并发数，默认 1 串行（定时 / CI）；手动执行可提升。
     """
     import httpx
     from sqlalchemy import select as _sel, or_
@@ -605,6 +766,7 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
 
     executor = ApiExecutor()
     step_results = []
+    slot_results: list = []     # 按段收结果；中途异常时也能拉平已跑完的部分
     var_store: dict = {}
     final_status = "failed"
     plan_name = ""
@@ -637,6 +799,8 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
                 plan.status = "passed"
                 plan.updated_at = _dt.utcnow()
                 await db.commit()
+                # 步骤被清空后重跑：上一轮的状态快照若还在，清掉免得前端接回旧进度
+                _plan_exec_tasks.pop(plan_id, None)
                 await ws_manager.broadcast_to_workspace({"type": "plan_done", "plan_id": plan_id,
                                                 "plan_name": plan_name,
                                                 "total": 0, "passed": 0, "failed": 0, "pass_rate": 100, "status": "passed"},
@@ -694,100 +858,199 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
                 proj_names = {s["name"] for s in proj_scripts}
                 scripts_by_project[pid] = proj_scripts + [s for s in global_scripts if s["name"] not in proj_names]
 
+        # 与单测执行同构的段/链模型：绑数据集的步骤按行展开成段，有依赖的
+        # 下游步骤每行整链串跑（变量行内接力），连续行段按 row_concurrency
+        # 行间并行；普通步骤原位串行（批次共享变量语义）
+        segments = _build_plan_segments(steps_plain, cases_plain)
         total_steps = len(steps_plain)
-        total_runs = sum(max(1, len(s.get("rows") or [])) for s in steps_plain)
+        # 每步的执行次数：链内步骤 = 链根行数（每行跑一遍整链），普通步骤 = 1
+        step_row_total = [1] * total_steps
+        for chain, row, _ds_id in segments:
+            if row is not None:
+                _n = max(1, len(steps_plain[chain[0]].get("rows") or []))
+                for j in chain:
+                    step_row_total[j] = _n
+        total_runs = sum(step_row_total)
+        # 登记执行状态：切菜单再回来时靠 exec-status 把进度接回来
+        _plan_task_start(plan_id, total_steps, total_runs, [
+            {"case_name": (cases_plain.get(s["case_id"]) or {}).get("name", ""),
+             "row_total": step_row_total[i]}
+            for i, s in enumerate(steps_plain)
+        ])
         await _notify_plan("start", plan_notify, plan_id=plan_id, plan_name=plan_name,
                            total=total_steps, passed=0, failed=0, pass_rate=0,
                            executed_by=executed_by, report_id=None)
-        for idx, step in enumerate(steps_plain):
-            case_dict = cases_plain.get(step["case_id"])
-            if not case_dict:
-                step_results.append({"step": idx+1, "case_id": step["case_id"],
-                                     "case_name": f"[用例#{step['case_id']} 不存在]",
-                                     "status": "skipped", "error": "用例不存在",
-                                     "duration_ms": 0, "assertions": [], "extracted_vars": {}, "response_preview": ""})
-                continue
-            proj           = projects_plain.get(step["case_project_id"], {})
-            base_url       = (proj.get("base_url", "") or "").rstrip("/")
-            auth_headers   = executor.build_auth_headers(proj) if proj else {}
-            global_headers = proj.get("global_headers") or {}
-            project_name   = proj.get("name", "")
-            step_scripts   = scripts_by_project.get(step["case_project_id"], global_scripts)
+
+        # 每步的纯数据上下文：项目 / 鉴权 / 脚本 / 代理 / hosts 解析一次，并行行复用
+        from skills.api_executor import parse_hosts_map, make_transport, build_proxy_kwargs
+        step_ctxs = []
+        for st in steps_plain:
+            proj = projects_plain.get(st["case_project_id"], {})
             effective_proxy = plan_proxy_url or proj.get("proxy_url", "")
-            from skills.api_executor import parse_hosts_map, make_transport, build_proxy_kwargs
-            _proxy_kwargs = build_proxy_kwargs(effective_proxy)
-            _hosts_map = {**parse_hosts_map(proj.get("hosts_map") or ""), **parse_hosts_map(plan_hosts_map_text)}
-            _transport = make_transport(_hosts_map, verify=False)
-            runs = step.get("rows") or []
-            row_total = max(1, len(runs))
-            await ws_manager.broadcast_all({"type": "plan_step_start", "plan_id": plan_id,
-                                            "step": idx+1, "total": total_steps,
-                                            "total_runs": total_runs, "row_total": row_total,
-                                            "case_name": case_dict.get("name", "")})
+            step_ctxs.append({
+                "case": cases_plain.get(st["case_id"]),
+                "base_url": (proj.get("base_url", "") or "").rstrip("/"),
+                "auth_headers": executor.build_auth_headers(proj) if proj else {},
+                "global_headers": proj.get("global_headers") or {},
+                "project_name": proj.get("name", ""),
+                "scripts": scripts_by_project.get(st["case_project_id"], global_scripts),
+                "proxy_kwargs": build_proxy_kwargs(effective_proxy),
+                "hosts_map": {**parse_hosts_map(proj.get("hosts_map") or ""),
+                              **parse_hosts_map(plan_hosts_map_text)},
+            })
+        # client 按项目缓存：一个数据集 500 行不该握 500 次手；初始化异常也缓存，
+        # 代理 / hosts 配置坏了时逐行记失败，而不是每行重建再报一遍
+        clients, client_errs = {}, {}
 
-            def _entry(result, r_i, row):
-                return {"step": idx+1, "case_id": case_dict.get("id"),
-                        "case_name": case_dict.get("name", ""), "module": case_dict.get("module", ""),
-                        "project_name": project_name, "method": result.get("method", ""),
-                        "url": result.get("url", ""), "status_code": result.get("status_code"),
-                        "duration_ms": result.get("duration_ms", 0), "status": result.get("status", "failed"),
-                        "assertions": result.get("assertions", []), "error": result.get("error", ""),
-                        "extracted_vars": result.get("extracted_vars", {}),
-                        "response_preview": result.get("response_preview", ""),
-                        # 绑了数据集才有行号；单行时留 None，前端就不会多渲染一个“第 1/1 行”
-                        "row_index": (r_i + 1) if row_total > 1 else None,
-                        "row_total": row_total if row_total > 1 else None,
-                        "dataset_id": step.get("dataset_id") if row_total > 1 else None,
-                        "_csv_row": row}
-
+        async def _client_for_step(j):
+            pid = steps_plain[j]["case_project_id"]
+            if pid in clients:
+                return clients[pid]
+            if pid in client_errs:
+                raise client_errs[pid]
+            sc = step_ctxs[j]
             try:
-                # client 放在行循环外层：一个数据集 500 行不该握 500 次手
-                async with httpx.AsyncClient(transport=_transport, verify=False, timeout=30.0, **_proxy_kwargs) as client:
-                    for r_i, row in enumerate(runs or [None]):
-                        # 行变量只作用于本行。_run_case 会把提取的变量写回传进去的 dict，
-                        # 所以给它一份副本，跑完再手动把 extracted_vars 并回共享池，
-                        # 否则第 1 行提取的 userId 会漏进第 2 行，行与行就不独立了
-                        scope = dict(var_store)
-                        if row:
-                            scope.update(row)
-                        try:
-                            result = await executor._run_case(
-                                client, base_url, case_dict, auth_headers, global_headers,
-                                var_store=scope, custom_scripts=step_scripts, project_name=project_name,
-                            )
-                        except Exception as row_err:
-                            result = {"case_id": case_dict.get("id"), "case_name": case_dict.get("name", ""),
-                                      "method": case_dict.get("method", ""), "url": base_url + case_dict.get("path", ""),
-                                      "status_code": None, "duration_ms": 0, "status": "failed",
-                                      "assertions": [], "error": str(row_err), "extracted_vars": {},
-                                      "response_preview": ""}
-                        for _k, _v in (result.get("extracted_vars") or {}).items():
-                            var_store[_k] = _v
-                        step_results.append(_entry(result, r_i, row))
-                        await ws_manager.broadcast_all({"type": "plan_step_done", "plan_id": plan_id,
-                                                        "step": idx+1, "total": total_steps,
-                                                        "total_runs": total_runs,
-                                                        "row": r_i + 1, "row_total": row_total,
-                                                        "case_name": case_dict.get("name", ""),
-                                                        "status": result.get("status"),
-                                                        "duration_ms": result.get("duration_ms", 0),
-                                                        "method": result.get("method", ""),
-                                                        "status_code": result.get("status_code"),
-                                                        "error": result.get("error", ""),
-                                                        "var_store": dict(var_store)})
-            except Exception as step_err:
-                # 连 client 都建不起来（代理 / hosts 配置坏了等），整步记一条失败，
-                # 不让一个步骤把后面的计划步骤全拖没
-                logger.warning(f"[plan_exec] 步骤 {idx+1} 初始化失败: {step_err}")
-                step_results.append(_entry({"status": "failed", "error": str(step_err)}, 0, None))
-                await ws_manager.broadcast_all({"type": "plan_step_done", "plan_id": plan_id,
-                                                "step": idx+1, "total": total_steps,
-                                                "total_runs": total_runs,
-                                                "row": 1, "row_total": 1,
-                                                "case_name": case_dict.get("name", ""),
-                                                "status": "failed", "duration_ms": 0,
-                                                "method": "", "status_code": None,
-                                                "error": str(step_err), "var_store": dict(var_store)})
+                client = httpx.AsyncClient(transport=make_transport(sc["hosts_map"], verify=False),
+                                           verify=False, timeout=30.0, **sc["proxy_kwargs"])
+            except Exception as ce:
+                client_errs[pid] = ce
+                raise
+            clients[pid] = client
+            return client
+
+        # 行号按段序预分配：并行时第 2 行可能先跑完，行号不能靠完成序计数
+        row_seen, seg_meta = {}, []
+        for chain, row, ds_id in segments:
+            ri, n_rows = 0, 0
+            if row is not None:
+                key = (ds_id, chain[0])
+                ri = row_seen.get(key, 0) + 1
+                row_seen[key] = ri
+                n_rows = max(1, len(steps_plain[chain[0]].get("rows") or []))
+            seg_meta.append((ri, n_rows))
+        slot_results = [None] * len(segments)   # 按段下标收结果：报告仍按“行 × 链”段序
+        started_steps = set()                   # plan_step_start 每步只发一次（首行触发）
+        done_runs = 0
+
+        async def _run_step(j, scope, ri, n_rows, row, ds_id, slot):
+            nonlocal done_runs
+            st, sc = steps_plain[j], step_ctxs[j]
+            case_dict = sc["case"]
+            row_total = step_row_total[j]
+            if case_dict is None:
+                # 用例已删：记 skipped（旧行为不推 WS，前端靠 plan_done 兑底），
+                # 但计入 done_runs，进度才能到 100
+                slot.append({"step": j + 1, "case_id": st["case_id"],
+                             "case_name": f"[用例#{st['case_id']} 不存在]",
+                             "status": "skipped", "error": "用例不存在",
+                             "duration_ms": 0, "assertions": [], "extracted_vars": {}, "response_preview": ""})
+                _plan_task_step(plan_id, j + 1, status="skipped", error="用例不存在",
+                                rowDone=row_total, rowTotal=row_total)
+                done_runs += 1
+                _plan_task_update(plan_id, done_runs=done_runs,
+                                  percent=int(done_runs / total_runs * 100) if total_runs else 100)
+                return
+            if j not in started_steps:
+                started_steps.add(j)
+                _plan_task_step(plan_id, j + 1, status="running", rowTotal=row_total)
+                _plan_task_update(plan_id, current_name=(
+                    f"{case_dict.get('name', '')}（{row_total} 行数据）" if row_total > 1
+                    else case_dict.get("name", "")))
+                await ws_manager.broadcast_all({"type": "plan_step_start", "plan_id": plan_id,
+                                                "step": j + 1, "total": total_steps,
+                                                "total_runs": total_runs, "row_total": row_total,
+                                                "case_name": case_dict.get("name", "")})
+            try:
+                client = await _client_for_step(j)
+                result = await executor._run_case(
+                    client, sc["base_url"], case_dict, sc["auth_headers"], sc["global_headers"],
+                    var_store=scope, custom_scripts=sc["scripts"], project_name=sc["project_name"],
+                )
+            except Exception as run_err:
+                # 单行 / 单步失败（含 client 建不起来）不拖垮整链与后续步骤
+                logger.warning(f"[plan_exec] 步骤 {j + 1} 执行失败: {run_err}")
+                result = {"case_id": case_dict.get("id"), "case_name": case_dict.get("name", ""),
+                          "method": case_dict.get("method", ""),
+                          "url": sc["base_url"] + case_dict.get("path", ""),
+                          "status_code": None, "duration_ms": 0, "status": "failed",
+                          "assertions": [], "error": str(run_err), "extracted_vars": {},
+                          "response_preview": ""}
+            # 提取变量按完成序并回共享池：普通步骤的跨段接力仍靠它
+            # （最后完成行覆盖，与旧口径一致）；链内接力走 scope，行变量不外泄
+            for _k, _v in (result.get("extracted_vars") or {}).items():
+                var_store[_k] = _v
+            slot.append({"step": j + 1, "case_id": case_dict.get("id"),
+                         "case_name": case_dict.get("name", ""), "module": case_dict.get("module", ""),
+                         "project_name": sc["project_name"], "method": result.get("method", ""),
+                         "url": result.get("url", ""), "status_code": result.get("status_code"),
+                         "duration_ms": result.get("duration_ms", 0), "status": result.get("status", "failed"),
+                         "assertions": result.get("assertions", []), "error": result.get("error", ""),
+                         "extracted_vars": result.get("extracted_vars", {}),
+                         "response_preview": result.get("response_preview", ""),
+                         # 绑了数据集的行段才有行号；普通步骤留 None，前端不多渲染“第 1/1 行”
+                         "row_index": ri if row is not None else None,
+                         "row_total": n_rows if row is not None else None,
+                         "dataset_id": ds_id if row is not None else None,
+                         "_csv_row": row})
+            done_runs += 1
+            # 状态快照按完成序累计：前端轮询重建的进度与 WS 实时推送同口径
+            task = _plan_exec_tasks.get(plan_id)
+            if task:
+                snap = next((s for s in task["steps"] if s["stepNum"] == j + 1), None)
+                if snap:
+                    snap["rowDone"] += 1
+                    snap["duration_ms"] += int(result.get("duration_ms") or 0)
+                    snap["method"] = result.get("method") or snap["method"]
+                    snap["status_code"] = result.get("status_code") or snap["status_code"]
+                    if result.get("status") != "passed":
+                        snap["failedRows"] += 1
+                        if not snap["error"]:
+                            snap["error"] = (f"第 {ri} 行：{result.get('error', '')}"
+                                             if row_total > 1 else (result.get("error") or ""))
+                    if snap["rowDone"] >= snap["rowTotal"]:
+                        snap["status"] = "failed" if snap["failedRows"] else "passed"
+                _plan_task_update(
+                    plan_id, done_runs=done_runs,
+                    percent=int(done_runs / total_runs * 100) if total_runs else 100,
+                    passed=sum(1 for sl in slot_results for r in (sl or []) if r["status"] == "passed"),
+                    failed=sum(1 for sl in slot_results for r in (sl or []) if r["status"] != "passed"),
+                )
+            await ws_manager.broadcast_all({"type": "plan_step_done", "plan_id": plan_id,
+                                            "step": j + 1, "total": total_steps,
+                                            "total_runs": total_runs,
+                                            "row": ri or 1, "row_total": row_total,
+                                            "case_name": case_dict.get("name", ""),
+                                            "status": result.get("status"),
+                                            "duration_ms": result.get("duration_ms", 0),
+                                            "method": result.get("method", ""),
+                                            "status_code": result.get("status_code"),
+                                            "error": result.get("error", ""),
+                                            "var_store": dict(var_store)})
+
+        async def _run_seg(idx):
+            chain, row, ds_id = segments[idx]
+            ri, n_rows = seg_meta[idx]
+            # 行变量只作用于本链：给共享池一份副本，链内靠 scope 接力，
+            # 第 1 行提取的 taskId 不会漏进第 2 行
+            scope = dict(var_store)
+            if row:
+                scope.update(row)
+            slot = []
+            slot_results[idx] = slot
+            for j in chain:
+                await _run_step(j, scope, ri, n_rows, row, ds_id, slot)
+
+        try:
+            # concurrency=1 时信号量 FIFO，执行序与旧版串行完全一致（定时 / CI 走这条）
+            await _run_exec_blocks(segments, _run_seg, row_concurrency)
+        finally:
+            for client in clients.values():
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+        # 按段下标收齐再拉平：并行完成序不定，报告明细仍按“行 × 链”段序
+        step_results = [e for sl in slot_results for e in (sl or [])]
 
         passed      = sum(1 for r in step_results if r["status"] == "passed")
         total       = len(step_results)
@@ -812,10 +1075,16 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
             await db.commit()
             await db.refresh(report)
             report_id = report.id
+        # 跑完了（无论有没有失败行）都记 done，附带汇总供回到页面的人补看结果
+        _plan_task_finish(plan_id, "done", total=total, passed=passed, failed=failed_count,
+                          pass_rate=pass_rate, report_id=report_id, result_status=final_status)
 
     except Exception as e:
         logger.error(f"[plan_exec] 计划 {plan_id} 执行异常: {e}", exc_info=True)
         aborted = True
+        # 中途异常也把已跑完的段拉平进明细，plan_done / 通知不丢部分结果
+        step_results = [e2 for sl in slot_results for e2 in (sl or [])]
+        _plan_task_finish(plan_id, "failed", error=str(e))
         try:
             async with _session_maker() as db:
                 plan_upd = (await db.execute(_sel(TestPlan).where(TestPlan.id == plan_id))).scalar_one_or_none()

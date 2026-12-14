@@ -1045,12 +1045,37 @@ async def create_order(user_id: int, product_id: int, quantity: int):
                       </el-tag>
                     </template>
                   </el-table-column>
-                  <el-table-column label="提取变量" min-width="140" show-overflow-tooltip>
-                    <template #default="{ row: r }">{{ varsText(r.extracted_vars) }}</template>
+                  <el-table-column label="断言" min-width="200">
+                    <template #default="{ row: r }">
+                      <template v-if="(r.assertions || []).length">
+                        <div v-for="(a, ai) in r.assertions" :key="ai"
+                          class="cmp-assert-line" :class="a.passed === false ? 'as-bad' : 'as-ok'">
+                          {{ a.passed === false ? '✗' : '✓' }} {{ assertionText(a) }}
+                        </div>
+                      </template>
+                      <span v-else style="color:#c0c4cc">—</span>
+                    </template>
                   </el-table-column>
-                  <el-table-column prop="response_preview" label="响应预览" min-width="200" show-overflow-tooltip />
+                  <el-table-column label="提取变量" min-width="140">
+                    <template #default="{ row: r }">{{ cmpClip(varsText(r.extracted_vars)) }}</template>
+                  </el-table-column>
+                  <el-table-column label="响应预览" width="90" align="center">
+                    <template #default="{ row: r }">
+                      <el-button v-if="r.response_preview" size="small" text type="primary"
+                        @click="openCmpPreview(r.case_name, r.response_preview)">查看</el-button>
+                      <span v-else style="color:#c0c4cc">—</span>
+                    </template>
+                  </el-table-column>
                   <el-table-column prop="error" label="错误" min-width="140" show-overflow-tooltip />
                 </el-table>
+                <!-- 行变量：并行时共享池同名变量互相覆盖，每行自己的变量在这里看 -->
+                <div v-if="Object.keys(cmpRowVars(row)).length" class="cmp-rowvars">
+                  <span class="cmp-rowvars-label">本行变量（行内接力后的最终值，点击看完整内容）：</span>
+                  <el-tag v-for="(v, k) in cmpRowVars(row)" :key="k" type="info" size="small"
+                    class="cmp-var-tag" @click="openCmpPreview(k, cmpPretty(v))">
+                    {{ k }} = {{ cmpClip(v, 60) }}
+                  </el-tag>
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="数据行" width="70" align="center">
@@ -1147,6 +1172,16 @@ async def create_order(user_id: int, product_id: int, quantity: int):
           <el-icon><Document /></el-icon> 导出 PDF
         </el-button>
       </template>
+    </el-dialog>
+
+    <!-- 对照模块的响应/长变量预览：格式化弹窗，避免大段 JSON 平铺在表格里 -->
+    <el-dialog v-model="cmpPreviewVisible" :title="cmpPreviewTitle" width="720px" append-to-body destroy-on-close>
+      <div style="display:flex;justify-content:flex-end;margin-bottom:4px">
+        <el-button size="small" text style="height:18px;font-size:11px;color:#999;padding:0" @click="copyCmpPreview">
+          <el-icon><CopyDocument /></el-icon> 复制
+        </el-button>
+      </div>
+      <pre class="response-preview-code" v-html="formatResponsePreview(cmpPreviewText)"></pre>
     </el-dialog>
 
     <!-- 数据集管理：看列名与预览行、删掉没人用的（被引用时后端会拦住并列出去处） -->
@@ -1277,7 +1312,7 @@ import ScriptDialog from './ApiTest/ScriptDialog.vue'
 import CodeAnalyzeDialog from './ApiTest/CodeAnalyzeDialog.vue'
 import CaseFormDialog from './ApiTest/CaseFormDialog.vue'
 import CaseResultExpand from './ApiTest/CaseResultExpand.vue'
-import { setupStatusText } from './ApiTest/resultFormat'
+import { setupStatusText, formatResponsePreview, assertionText } from './ApiTest/resultFormat'
 import { useWorkspaceStore } from '../stores/workspace'
 import { useAuthStore } from '../stores/auth'
 import { useWebSocket } from '../composables/useWebSocket'
@@ -1612,7 +1647,7 @@ const resumeGenTask = async (pid) => {
   }
 }
 
-onBeforeUnmount(stopGenPoll)
+onBeforeUnmount(() => { stopGenPoll(); stopExecPoll() })
 
 // ── 单测执行 ──
 const executing = ref(false)
@@ -1784,6 +1819,77 @@ const execCsvSpan = makeCsvSpan(computed(() => csvRowSpans(execResults.value)))
 const reportCsvSpan = makeCsvSpan(computed(() => csvRowSpans(selectedReport.value?.details || [])))
 const execSummary = reactive({ passed: 0, failed: 0, pass_rate: 0 })
 
+// ── 执行任务的「接着看」──────────────────────────────────────
+// 与生成任务同理：执行在后端 BackgroundTasks 里照跑，但切菜单会卸载本页、
+// WS 被关掉，进度消息全丢。回来时按服务端 exec-status 把进度与结果接回来。
+// 恢复路径故意不重连 WS：本页只有一个 useWebSocket 实例，connect 会顶掉
+// 前一个连接，与生成/压测共用会互斥打架，轮询兜底即可。
+const EXEC_POLL_MS = 2000
+let _execPollTimer = null
+
+const stopExecPoll = () => {
+  if (_execPollTimer) { clearInterval(_execPollTimer); _execPollTimer = null }
+}
+
+// WS 和轮询两条路都可能先收到完成，收拢到一个幂等出口。
+// notify=false 是给「回到页面补看结果」用的：每选一次项目都弹一条 toast 太噪。
+const finishExecTask = (status, s = {}, notify = true) => {
+  stopExecPoll()
+  executing.value = false
+  if (status === 'failed') {
+    execProgress.value = 0
+    execStage.value = ''
+    if (notify) ElMessage.error('执行失败：' + (s.error || '未知错误'))
+    return
+  }
+  execProgress.value = 100
+  execResults.value = s.results || []
+  execSummary.passed = s.passed || 0
+  execSummary.failed = s.failed || 0
+  execSummary.pass_rate = s.pass_rate || 0
+  loadReports()
+  if (notify) ElMessage.success(`执行完成，通过率 ${s.pass_rate || 0}%（${s.passed || 0}/${(s.passed || 0) + (s.failed || 0)}）`)
+}
+
+const startExecPoll = (pid) => {
+  stopExecPoll()
+  _execPollTimer = setInterval(async () => {
+    if (currentProject.value?.id !== pid) return stopExecPoll()   // 换了项目就别再刷
+    let s
+    try { s = await apiTestApi.execStatus(pid) } catch { return }
+    const st = s?.status || 'idle'
+    if (st === 'running') {
+      execProgress.value = s.percent || 0
+      execStage.value = s.stage || '执行中'
+    } else if (st === 'done' || st === 'failed') {
+      finishExecTask(st, s)
+    } else {
+      // 后端重启过：任务跟进程一起没了，状态也查不到，不能一直转圈
+      stopExecPoll()
+      executing.value = false
+      execProgress.value = 0
+      execStage.value = ''
+    }
+  }, EXEC_POLL_MS)
+}
+
+const resumeExecTask = async (pid) => {
+  stopExecPoll()
+  if (!pid) return
+  let s
+  try { s = await apiTestApi.execStatus(pid) } catch { return }
+  const st = s?.status || 'idle'
+  if (st === 'running') {
+    executing.value = true
+    execProgress.value = s.percent || 0
+    execStage.value = s.stage || '执行中'
+    startExecPoll(pid)
+  } else if (st === 'done' || st === 'failed') {
+    // 补看结果不弹 toast：这路是选项目时触发的，每次切项目都弹一条太噪
+    finishExecTask(st, s, false)
+  }
+}
+
 // ── 压测 ──
 const activeTab = ref('cases-mgmt')
 const loadRunning = ref(false)
@@ -1854,6 +1960,9 @@ const analysisHtml = computed(() => analysisResult.value ? marked.parse(analysis
 const { connect: connectWs, disconnect: disconnectWs } = useWebSocket(data => handleWsMsg(data))
 
 const handleWsMsg = (data) => {
+  // 执行类消息的项目守卫：A 项目执行中切到 B 项目，A 的残留消息不能污染 B 的面板
+  const execMsg = ['api_exec_progress', 'setup', 'retry', 'api_exec_done', 'api_exec_error'].includes(data.type)
+  if (execMsg && data.project_id && data.project_id !== currentProject.value?.id) return
   if (data.type === 'api_gen_progress') {
     genProgress.value = data.percent || 0
     genStage.value = data.stage || ''
@@ -1865,30 +1974,27 @@ const handleWsMsg = (data) => {
     disconnectWs()
     finishGenTask('failed', { error: data.message })
   } else if (data.type === 'api_exec_progress') {
+    if (!executing.value) return   // 没在执行：残留消息不能把空面板刷出进度
     execProgress.value = data.progress || 0
     execStage.value = `${data.current}/${data.total} ${data.case_name}`
     lastExecStatus.value = data.status
   } else if (data.type === 'setup') {
+    if (!executing.value) return
     // 前置用例进度；owner 非空 = 用例级前置，标出它属于哪条主用例，
     // 否则一批里每条用例都刷“[前置] 登录 ✓”看不出是为谁跑的
     const owner = data.owner ? `·${data.owner}` : ''
     execStage.value = `[前置${owner}] ${data.label} ${data.status === 'running' ? '执行中...' : data.status === 'passed' ? '✓' : '✗'}`
   } else if (data.type === 'retry') {
+    if (!executing.value) return
     // 鉴权失败自动重试提示
     execStage.value = `[重试] ${data.case_name}：${data.reason}`
   } else if (data.type === 'api_exec_done') {
-    executing.value = false
-    execProgress.value = 100
-    execResults.value = data.results || []
-    execSummary.passed = data.passed || 0
-    execSummary.failed = data.failed || 0
-    execSummary.pass_rate = data.pass_rate || 0
+    // 统一走 finishExecTask：轮询也可能先一步收到完成，两处各写一套必对不上
+    finishExecTask('done', data)
     disconnectWs()
-    loadReports()
   } else if (data.type === 'api_exec_error') {
     // 后端执行异常兜底：立即结束"执行中"状态，避免页面永久卡住
-    executing.value = false
-    ElMessage.error('执行失败：' + (data.message || '未知错误'))
+    finishExecTask('failed', { error: data.message })
     disconnectWs()
   } else if (data.type === 'load_metrics') {
     appendChartPoint(data)
@@ -1917,10 +2023,13 @@ const selectProject = async (p) => {
   selectedUnitCases.value = []
   selectedLoadCases.value = []
   if (activeTab.value === 'reports') loadReports()
-  // 切走再切回来：生成可能还在后端跑，把进度接回来（上一项目的残留状态先清掉）
+  // 切走再切回来：生成/执行可能还在后端跑，把进度接回来（上一项目的残留状态先清掉）
   genStage.value = ''
   genError.value = false
   resumeGenTask(p.id)
+  executing.value = false
+  execStage.value = ''
+  resumeExecTask(p.id)
 }
 
 const showProjectDialog = async (p) => {
@@ -2438,8 +2547,10 @@ const executeSelected = async () => {
     // 绑了数据集才传行间并发：普通批量执行仍是批次共享变量的串行语义
     if (boundSelectedCases.value.length) payload.row_concurrency = rowConcurrency.value
     const res = await apiTestApi.executeCases(currentProject.value.id, payload)
-    // 绑定了数据集时后端会带回「按行遍历 + 联动下游」的 hint，顶出来让用户知道结果数为什么变多
-    if (res?.message && res.message !== '执行任务已启动') ElMessage.success(res.message)
+    // 绑定了数据集时后端会带回「按行遍历 + 联动下游」的 hint，短显 2 秒即收，不挡进度面板
+    if (res?.message && res.message !== '执行任务已启动') {
+      ElMessage.success({ message: res.message, duration: 2000 })
+    }
   } catch (e) {
     executing.value = false
     disconnectWs()
@@ -2624,6 +2735,32 @@ const varsText = (vars) => {
   return pairs.length ? pairs.join('、') : '—'
 }
 
+// 长文本截断：响应预览/变量值可能是大段 JSON，表格里只放截断文本，点击弹窗看全量
+const cmpClip = (v, n = 120) => {
+  const s = typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')
+  return s.length > n ? s.slice(0, n) + '…' : s
+}
+// 弹窗里尝试把字符串化 JSON 格式化，可读性更好
+const cmpPretty = (v) => {
+  const s = typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v ?? '')
+  try { return JSON.stringify(JSON.parse(s), null, 2) } catch { return s }
+}
+// 本行变量：按执行顺序聚合该行各步 extracted_vars（后覆盖前，与行内接力语义一致）
+const cmpRowVars = (g) => g.results.reduce((m, r) => Object.assign(m, r.extracted_vars || {}), {})
+const cmpPreviewVisible = ref(false)
+const cmpPreviewTitle = ref('')
+const cmpPreviewText = ref('')
+const openCmpPreview = (title, text) => {
+  cmpPreviewTitle.value = title || '响应预览'
+  cmpPreviewText.value = text || ''
+  cmpPreviewVisible.value = true
+}
+const copyCmpPreview = () => {
+  navigator.clipboard.writeText(cmpPreviewText.value || '')
+    .then(() => ElMessage.success('已复制'))
+    .catch(() => ElMessage.error('复制失败'))
+}
+
 const formatTime = (iso) => {
   if (!iso) return ''
   // 后端存 UTC，加 Z 让浏览器当 UTC 解析后转本地时间
@@ -2778,6 +2915,37 @@ watch(activeTab, (tab) => {
   vertical-align: middle;
 }
 .group-select-link:hover { background: #ecf5ff; }
+
+/* 对照模块：本行变量汇总（点击 tag 弹窗看完整值） */
+.cmp-rowvars { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.cmp-rowvars-label { font-size: 12px; color: #909399; }
+.cmp-var-tag { cursor: pointer; margin-right: 4px; }
+.cmp-assert-line { line-height: 1.7; word-break: break-all; font-size: 12px; }
+.cmp-assert-line.as-ok { color: #389e0d; }
+.cmp-assert-line.as-bad { color: #cf1322; }
+
+/* 对照预览弹窗代码块（与 CaseResultExpand 同款暗色高亮） */
+.response-preview-code {
+  background: #1e1e2e;
+  color: #cdd6f4;
+  padding: 10px 14px;
+  border-radius: 6px;
+  margin: 0;
+  max-height: 460px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-x: hidden;
+  font-family: 'SFMono-Regular', Consolas, 'Courier New', monospace;
+  font-size: 11.5px;
+  line-height: 1.65;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.response-preview-code :deep(.rp-key)  { color: #89b4fa; }
+.response-preview-code :deep(.rp-str)  { color: #a6e3a1; }
+.response-preview-code :deep(.rp-num)  { color: #fab387; }
+.response-preview-code :deep(.rp-bool) { color: #cba6f7; }
+.response-preview-code :deep(.rp-null) { color: #6c7086; font-style: italic; }
 
 /* ── 接口组行背景 ── */
 :deep(.case-group-row) { cursor: pointer; }

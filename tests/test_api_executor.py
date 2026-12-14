@@ -80,6 +80,48 @@ def test_jsonpath_get_missing_key():
         ex._jsonpath_get(data, "$.missing")
 
 
+def test_jsonpath_get_descends_stringified_json():
+    """异步任务结果常把 JSON 塞在 content 字符串里：$.result.content.pass 要能下钻解包。"""
+    ex = _executor()
+    data = {"result": {"content": '{"pass": true, "items": [{"n": 1}]}'}}
+    assert ex._jsonpath_get(data, "$.result.content.pass") is True
+    assert ex._jsonpath_get(data, "$.result.content.items[0].n") == 1
+
+
+def test_jsonpath_get_string_terminal_unchanged():
+    """路径终点是字符串节点时返回原字符串：变量提取语义不变。"""
+    ex = _executor()
+    raw = '{"pass": true}'
+    data = {"result": {"content": raw}}
+    assert ex._jsonpath_get(data, "$.result.content") == raw
+
+
+def test_jsonpath_get_non_json_string_still_missing():
+    """非 JSON 字符串保持原路径不存在语义，不吞错假命中。"""
+    ex = _executor()
+    data = {"result": {"content": "plain text"}}
+    with pytest.raises((KeyError, TypeError)):
+        ex._jsonpath_get(data, "$.result.content.pass")
+
+
+def test_flexible_equal_bool_vs_string():
+    """UI 期望填 "true" 与 JSON 实际 True 大小写不敏感命中，与轮询口径一致。"""
+    ex = _executor()
+    assert ex._flexible_equal(True, "true")
+    assert ex._flexible_equal(False, "FALSE")
+    assert ex._flexible_equal("true", True)
+    assert not ex._flexible_equal(True, "false")
+
+
+def test_eval_json_path_stringified_content_bool():
+    """端到端：content 字符串化 JSON + 期望 "true" 字符串，断言须判过。"""
+    ex = _executor()
+    resp = _make_resp(200, {"result": {"content": '{"pass": true}'}})
+    a = {"type": "json_path", "path": "$.result.content.pass", "expected": "true", "match_type": "equals"}
+    r = ex._eval_json_path(resp, a)
+    assert r["passed"] is True and r["actual"] is True
+
+
 # ── _run_assertions ───────────────────────────────────────────────────────────
 
 def test_run_assertions_status_code_pass():

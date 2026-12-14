@@ -11,6 +11,30 @@ export const matchTypeLabel = (mt) => {
 // 变量占位符的可读形式
 export const varRef = (name) => `{{var:${name}}}`
 
+// 断言结果 → 一行可读文案（分享页表格用，与 CaseResultExpand 展开明细同口径）。
+// 入库的真实字段是 type/path/match_type/expected/actual（response_time 用 max_ms/actual_ms，
+// header 用 name，response_size 用 op）；旧渲染取 field/comparator 永远为空。
+// 后端 report_render.assertion_text 有一份同口径实现，改文案时两边同步。
+export const assertionText = (a) => {
+  if (!a || typeof a !== 'object') return ''
+  const val = (v) => (v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v))
+  const cut = (s, n = 60) => (s.length > n ? s.slice(0, n) + '…' : s)
+  const mt = matchTypeLabel(a.match_type || 'equals')
+  const unary = ['exists', 'not_exists', 'not_empty'].includes(a.match_type)
+  const exp = unary ? '' : ' ' + val(a.expected)
+  let head
+  if (a.type === 'status_code') head = `状态码 ${val(a.expected)}`
+  else if (a.type === 'json_path') head = `${a.path || ''} ${mt}${exp}`
+  else if (a.type === 'response_time') head = `响应时间 ≤ ${val(a.max_ms)}ms`
+  else if (a.type === 'header') head = `响应头 ${a.name || a.path || ''} ${mt}${exp}`
+  else if (a.type === 'response_size') head = `体大小 ${a.op || '<='} ${val(a.expected)} 字节`
+  else head = val(a.type) || '断言'
+  const actual = a.type === 'response_time' ? `${val(a.actual_ms)}ms` : cut(val(a.actual))
+  let text = actual ? `${head} → ${actual}` : head
+  if (a.passed === false && a.error) text += `（${cut(String(a.error))}）`
+  return text
+}
+
 // 前置用例执行状态 → 中文文案
 export const setupStatusText = (s) => ({
   passed: '通过', failed: '失败', skipped: '已跳过', missing: '已删除', error: '异常',
