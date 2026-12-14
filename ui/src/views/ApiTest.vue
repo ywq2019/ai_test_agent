@@ -333,6 +333,8 @@
                       <case-result-expand :row="row" />
                     </template>
                   </el-table-column>
+                  <!-- 执行序：数组顺序即执行顺序，序号列让链式/多行结果的先后一目了然 -->
+                  <el-table-column type="index" label="执行序" width="64" align="center" />
                   <el-table-column prop="method" label="方法" width="68">
                     <template #default="{ row }">
                       <el-tag :type="methodColor(row.method)" size="small">{{ row.method }}</el-tag>
@@ -1000,6 +1002,67 @@ async def create_order(user_id: int, product_id: int, quantity: int):
           </template>
         </el-descriptions>
 
+        <!-- 参数 ↔ 结果对照：数据驱动报告专属，每行 CSV 参数与该行跑出的接口结果一一对应 -->
+        <template v-if="csvRowGroups.length">
+          <div style="font-weight:600;margin:4px 0 8px;font-size:13px">
+            参数 ↔ 结果对照
+            <span style="margin-left:8px;font-weight:normal;color:#909399;font-size:12px">
+              每行数据与该行执行的接口结果一一对应，展开看每个接口的响应与提取变量
+            </span>
+          </div>
+          <div v-if="selectedReport.summary?.chain?.length" style="margin-bottom:8px;font-size:12px;color:#606266">
+            行内执行顺序：
+            <el-tag v-for="(n, i) in selectedReport.summary.chain" :key="i" size="small" type="info"
+              style="margin-right:4px">{{ i + 1 }}. {{ n }}</el-tag>
+          </div>
+          <el-table :data="csvRowGroups" size="small" max-height="420" stripe
+            :row-key="(g) => `${selectedReport.id}_row_${g.row_index}`">
+            <el-table-column type="expand">
+              <template #default="{ row }">
+                <el-table :data="row.results" size="small" border>
+                  <el-table-column type="index" label="序" width="46" align="center" />
+                  <el-table-column prop="case_name" label="用例" min-width="160" show-overflow-tooltip />
+                  <el-table-column prop="status_code" label="状态码" width="70" align="center" />
+                  <el-table-column prop="duration_ms" label="耗时ms" width="76" align="right" />
+                  <el-table-column label="结果" width="64" align="center">
+                    <template #default="{ row: r }">
+                      <el-tag :type="r.status === 'passed' ? 'success' : 'danger'" size="small">
+                        {{ r.status === 'passed' ? '通过' : '失败' }}
+                      </el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="提取变量" min-width="140" show-overflow-tooltip>
+                    <template #default="{ row: r }">{{ varsText(r.extracted_vars) }}</template>
+                  </el-table-column>
+                  <el-table-column prop="response_preview" label="响应预览" min-width="200" show-overflow-tooltip />
+                  <el-table-column prop="error" label="错误" min-width="140" show-overflow-tooltip />
+                </el-table>
+              </template>
+            </el-table-column>
+            <el-table-column label="数据行" width="70" align="center">
+              <template #default="{ row }">
+                <span style="display:inline-block;padding:0 6px;border-radius:9px;background:#ecf5ff;color:#409eff;font-size:11px;font-weight:600;line-height:18px">#{{ row.row_index }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column v-for="col in csvParamColumns" :key="col"
+              :label="colLabel(col, selectedReport.summary.types)" min-width="110" show-overflow-tooltip>
+              <template #default="{ row }">{{ cellText(row.params[col]) }}</template>
+            </el-table-column>
+            <el-table-column label="结果对应（执行顺序）" min-width="260">
+              <template #default="{ row }">
+                <el-tag v-for="(r, i) in row.results" :key="i"
+                  :type="r.status === 'passed' ? 'success' : 'danger'" size="small"
+                  style="margin:0 4px 2px 0">{{ i + 1 }}.{{ r.case_name }}</el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="通过/总" width="76" align="center">
+              <template #default="{ row }">
+                {{ row.results.filter(r => r.status === 'passed').length }}/{{ row.results.length }}
+              </template>
+            </el-table-column>
+          </el-table>
+        </template>
+
         <!-- 单测 / 数据驱动的用例明细（可展开错误详情） -->
         <template v-if="['unit', 'data_driven'].includes(selectedReport.report_type) && selectedReport.details?.length">
           <div style="font-weight:600;margin-bottom:8px;font-size:13px">用例执行明细</div>
@@ -1014,6 +1077,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
                 <case-result-expand :row="row" />
               </template>
             </el-table-column>
+            <el-table-column type="index" label="执行序" width="64" align="center" />
             <el-table-column prop="method" label="方法" width="72">
               <template #default="{ row }">
                 <el-tag :type="methodColor(row.method)" size="small">{{ row.method }}</el-tag>
@@ -1162,6 +1226,12 @@ async def create_order(user_id: int, product_id: int, quantity: int):
             {{ dataDrivenForm.source === 'dataset'
               ? '已入库的行在上传时就定好了，要改重新上传一份'
               : '测 “ admin” 这类首尾空格边界值时打开' }}
+          </span>
+        </el-form-item>
+        <el-form-item label="联动下游">
+          <el-switch v-model="dataDrivenForm.include_downstream" />
+          <span style="margin-left:8px;font-size:12px;color:#909399">
+            每行数据按依赖顺序串跑本用例与依赖它的下游用例（前置引用链），提取变量行内接力
           </span>
         </el-form-item>
       </el-form>
@@ -1674,7 +1744,7 @@ const dataDrivenCase = ref(null)
 const dataDrivenFiles = ref([])
 const dataDrivenForm = reactive({
   source: 'upload', dataset_id: null, delay_ms: 0, keep_spaces: false,
-  save_as_dataset: false, set_default: false,
+  save_as_dataset: false, set_default: false, include_downstream: false,
 })
 const dataDrivenSubmitting = ref(false)
 const datasets = ref([])
@@ -1768,6 +1838,7 @@ const openDataDrivenDialog = (row) => {
   dataDrivenForm.set_default = false
   dataDrivenForm.delay_ms = 0
   dataDrivenForm.keep_spaces = false
+  dataDrivenForm.include_downstream = false
   datasetPreview.value = null
   dataDrivenDialogVisible.value = true
   loadDatasets()
@@ -1843,6 +1914,7 @@ const submitDataDriven = async () => {
     }
     formData.append('delay_ms', dataDrivenForm.delay_ms || 0)
     formData.append('keep_spaces', dataDrivenForm.keep_spaces ? 'true' : 'false')
+    formData.append('include_downstream', dataDrivenForm.include_downstream ? 'true' : 'false')
     const res = await apiTestApi.dataDrivenExecute(currentProject.value.id, dataDrivenCase.value.id, formData)
     // 后端会带回行数、截断、列名规范化提示，不能只写死一句「已启动」
     ElMessage.success(res?.message || '数据驱动执行已启动，请查看执行结果')
@@ -2681,6 +2753,30 @@ const csvRowText = (row) => {
   if (!data) return '—'
   const pairs = Object.entries(data).map(([k, v]) => `${k}=${cellText(v)}`)
   return pairs.length ? pairs.join('   ') : '(空数据行)'
+}
+
+// 参数↔结果对照：按 row_index 分组（首次出现序 = 执行序），组内 results 保持执行顺序
+const csvRowGroups = computed(() => {
+  const r = selectedReport.value
+  if (!r || r.report_type !== 'data_driven' || !(r.details || []).length) return []
+  const groups = []
+  const byRow = new Map()
+  for (const d of r.details) {
+    const key = d.row_index ?? 0
+    let g = byRow.get(key)
+    if (!g) {
+      g = { row_index: key, params: d._csv_row || {}, results: [] }
+      byRow.set(key, g)
+      groups.push(g)
+    }
+    g.results.push(d)
+  }
+  return groups
+})
+const csvParamColumns = computed(() => selectedReport.value?.summary?.columns || [])
+const varsText = (vars) => {
+  const pairs = Object.entries(vars || {}).map(([k, v]) => `${k}=${cellText(v)}`)
+  return pairs.length ? pairs.join('、') : '—'
 }
 
 const formatTime = (iso) => {

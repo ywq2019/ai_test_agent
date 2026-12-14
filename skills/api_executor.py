@@ -123,6 +123,37 @@ class ExecContext:
         self.setup_done = False
 
 
+def build_downstream_chain(cases: List[Dict], root_id: int) -> List[Dict]:
+    """从 root 出发按依赖序收集传递下游依赖者（数据驱动联动执行用）。
+
+    cases 为项目内全量用例 dict（含 setup_cases 引用）。某用例的前置引用了
+    链内用例才会被收进链，因此天然顺序 = 执行顺序（创建→查询→再加工→查询）。
+    循环引用靠 in_chain 集合截断，不会死循环；与 root 无依赖关系的用例不收，
+    保证无下游时行为与旧版单用例执行完全一致。
+    """
+    by_id = {c.get("id"): c for c in cases if c.get("id") is not None}
+    root = by_id.get(root_id)
+    if root is None:
+        return []
+    chain = [root]
+    in_chain = {root_id}
+    while True:
+        added = False
+        for c in cases:
+            cid = c.get("id")
+            if cid is None or cid in in_chain:
+                continue
+            refs = {sc.get("case_id") for sc in (c.get("setup_cases") or [])
+                    if isinstance(sc, dict)}
+            if refs & in_chain:
+                chain.append(c)
+                in_chain.add(cid)
+                added = True
+        if not added:
+            break
+    return chain
+
+
 class ApiExecutor:
 
     def _build_client(self, project: Dict):

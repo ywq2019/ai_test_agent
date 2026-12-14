@@ -269,6 +269,15 @@ def _script_dict(s: CustomScript) -> dict:
     }
 
 
+def _order_cases_by_selection(cases: list, case_ids: list) -> list:
+    """按前端勾选顺序重排执行序：SQL IN 不保序，不重排的话执行顺序是数据库
+    物理序，结果表/报告的接口排列就和界面勾选顺序对不上。未选中的 id 排末尾。"""
+    if not case_ids:
+        return cases
+    order = {cid: i for i, cid in enumerate(case_ids)}
+    return sorted(cases, key=lambda c: order.get(c.get("id"), len(order)))
+
+
 def _report_dict(r: ApiTestReport) -> dict:
     return {
         "id": r.id, "project_id": r.project_id, "project_name": r.project_name,
@@ -1163,6 +1172,7 @@ async def execute_data_driven(
     dataset_id: Optional[int] = Form(None),
     delay_ms: int = Form(0),
     keep_spaces: bool = Form(False),
+    include_downstream: bool = Form(False),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
     background_tasks: BackgroundTasks = None,
@@ -1177,6 +1187,8 @@ async def execute_data_driven(
 
     - delay_ms：行与行之间的间隔（毫秒），打限流严格的接口时用，0=不等待
     - keep_spaces：保留数据首尾空格（测 " admin" 这类边界值时打开），仅对上传文件生效
+    - include_downstream：联动下游依赖链。每行数据先跑本用例，再按依赖顺序串跑
+      前置引用了它的下游用例（①→②→③→④），提取变量在行内接力、行与行之间隔离
     """
     from skills.dataset_store import describe_for_run, load_dataset
 
@@ -1261,6 +1273,16 @@ async def execute_data_driven(
 
     proj_dict = _proj_dict(proj)
     case_dict = _case_dict(case)
+    # 联动下游：从本用例出发收集传递依赖者（谁的前置引用了链内用例谁就入链），
+    # 天然按依赖序排列；无下游时回退单用例，行为与旧版完全一致
+    chain_dicts = [case_dict]
+    if include_downstream:
+        from skills.api_executor import build_downstream_chain
+        all_r = await db.execute(select(ApiCase).where(ApiCase.project_id == project_id))
+        chain = build_downstream_chain([_case_dict(c) for c in all_r.scalars()], case_id)
+        if len(chain) > 1:
+            chain_dicts = chain
+    chain_names = [c.get("name") or "" for c in chain_dicts]
     # 后台任务跑在请求结束后，那时 db session 已关闭，再访问 ORM 属性会懒加载报错，
     # 所以需要用到的字段全部在请求内取成纯 dict / 标量
     project_name = proj.name
@@ -1303,23 +1325,24 @@ async def execute_data_driven(
                                 "current": _i + 1,
                                 "total": total_rows,
                                 "progress": int((_i + 1) / total_rows * 100),
-                                "case_name": f"第 {_i + 1}/{total_rows} 行 · {case_name}",
+                                "case_name": f"第 {_i + 1}/{total_rows} 行 · {p.get('case_name') or case_name}",
                                 "status": p.get("status"),
                             }
                         await ws_manager.broadcast(payload, client_id=ws_cid)
 
                     summary = await api_executor.execute_cases(
-                        proj_dict, [case_dict],
+                        proj_dict, chain_dicts,
                         progress_cb=row_cb,
                         custom_scripts=custom_scripts,
                         extra_var_store=row,   # CSV 行数据注入
                         ctx=ctx,
                     )
-                    result = summary["results"][0] if summary["results"] else {}
-                    result["_csv_row"] = row
-                    result["row_index"] = i + 1
-                    result["_row_index"] = i + 1   # 保留旧字段，已存报告的前端不报错
-                    all_results.append(result)
+                    # 联动模式下每行产出整链 N 条结果，逐条打标行号；单用例时仍是 1 条
+                    for result in summary["results"]:
+                        result["_csv_row"] = row
+                        result["row_index"] = i + 1
+                        result["_row_index"] = i + 1   # 保留旧字段，已存报告的前端不报错
+                        all_results.append(result)
 
             passed = sum(1 for r in all_results if r.get("status") == "passed")
             pass_rate = round(passed / len(all_results) * 100, 1) if all_results else 0
@@ -1327,7 +1350,9 @@ async def execute_data_driven(
                 report = ApiTestReport(
                     project_id=project_id, project_name=project_name, report_type="data_driven",
                     total=len(all_results), passed=passed, failed=len(all_results) - passed,
-                    summary={"pass_rate": pass_rate, "rows": len(rows), **dataset_meta},
+                    summary={"pass_rate": pass_rate, "rows": len(rows),
+                             **({"chain": chain_names} if len(chain_dicts) > 1 else {}),
+                             **dataset_meta},
                     details=all_results,
                     created_by=username,
                 )
@@ -1361,6 +1386,8 @@ async def execute_data_driven(
     label = f"数据集「{dataset_meta['dataset_name']}」" if dataset_meta["source"] == "dataset" \
         else (dataset_meta.get("source_file") or "上传的 CSV")
     hint = f"数据驱动执行已启动，{label} 共 {total_rows} 行数据"
+    if len(chain_dicts) > 1:
+        hint += f"；已联动下游依赖链：{' → '.join(chain_names)}（每行按序串跑，变量行内接力）"
     if dataset_meta.get("cap_note"):
         hint += f"（{dataset_meta['cap_note']}）"
     elif dataset_meta["truncated"]:
@@ -1819,7 +1846,10 @@ async def execute_api_cases(
                 q = select(ApiCase).where(ApiCase.project_id == project_id)
                 if case_ids:
                     q = q.where(ApiCase.id.in_(case_ids))
+                q = q.order_by(ApiCase.created_at)
                 cases = [_case_dict(c) for c in (await s.execute(q)).scalars().all()]
+                # 执行序 = 勾选序：结果表与报告按执行顺序排列，序号列才对得上界面
+                cases = _order_cases_by_selection(cases, case_ids)
                 sq = select(CustomScript).where(
                     _or(CustomScript.project_id == project_id, CustomScript.project_id == None)
                 )

@@ -57,6 +57,8 @@ DEFAULT_MODULES = [
     "test_mock_ai_parse",
     "test_gen_biz_code_assertion",
     "test_case_setup_prerequisite",
+    "test_data_driven_chain",
+    "test_exec_order",
     "test_gen_task_state",
     "test_ai_case_cancel",
     "test_pro_max_prompt",
