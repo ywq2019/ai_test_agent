@@ -121,6 +121,8 @@ class ExecContext:
         self.project_name = project_name
         self.var_store: Dict[str, Any] = {}   # 前置用例产出的共享变量（token 等）
         self.setup_done = False
+        # 行间并行时多个 execute_cases 会同时进入前置分支，用锁保证只跑一次
+        self.setup_lock = asyncio.Lock()
 
 
 def _case_var_refs(case: Dict) -> set:
@@ -440,18 +442,25 @@ class ApiExecutor:
         async with self._client_for(project, ctx) as client:
 
             # ── Step 1：执行前置用例（刷新 token 等全局变量）────────────────
-            # 共享 ctx 时前置只跑一次，否则数据驱动 500 行 = 500 次登录
-            if setup_cases and not (use_shared and ctx.setup_done):
-                logger.info(f"[setup] 开始执行 {len(setup_cases)} 个前置用例...")
-                await self._run_setup_cases(
-                    client, setup_cases, custom_scripts,
-                    ctx.var_store if use_shared else var_store, progress_cb
-                )
-                if use_shared:
-                    ctx.setup_done = True
+            # 共享 ctx 时前置只跑一次，否则数据驱动 500 行 = 500 次登录；
+            # 行间并行时靠 setup_lock 防多个行段同时把前置各跑一遍
+            if setup_cases and use_shared:
+                async with ctx.setup_lock:
+                    if not ctx.setup_done:
+                        logger.info(f"[setup] 开始执行 {len(setup_cases)} 个前置用例...")
+                        await self._run_setup_cases(
+                            client, setup_cases, custom_scripts, ctx.var_store, progress_cb
+                        )
+                        ctx.setup_done = True
+                        # 前置用例执行完立即持久化全局变量，确保后续用例能读到最新值
+                        await flush_global_vars(source_project=project_name)
                     # 前置产出的 token 等共享变量同步给本次调用（局部变量仍保持副本）
                     var_store = {**ctx.var_store, **var_store}
-                # 前置用例执行完立即持久化全局变量，确保后续用例能读到最新值
+            elif setup_cases:
+                logger.info(f"[setup] 开始执行 {len(setup_cases)} 个前置用例...")
+                await self._run_setup_cases(
+                    client, setup_cases, custom_scripts, var_store, progress_cb
+                )
                 await flush_global_vars(source_project=project_name)
 
             # ── Step 2：执行正式用例 ─────────────────────────────────────────
@@ -640,7 +649,7 @@ class ApiExecutor:
                 }
 
             duration_ms = int((time.time() - t0) * 1000)
-            assertion_results = self._run_assertions(resp, duration_ms, case.get("assertions") or [])
+            assertion_results = self._run_assertions(resp, duration_ms, case.get("assertions") or [], var_store=var_store)
             passed = all(a["passed"] for a in assertion_results)
             failed_assertions = [a for a in assertion_results if not a["passed"]]
             error_parts = []
@@ -820,18 +829,49 @@ class ApiExecutor:
             return text[:_PREVIEW_LIMIT] + "…（响应过长，预览已截断）"
         return text
 
-    def _run_assertions(self, resp, duration_ms: int, assertions: List[Dict]) -> List[Dict]:
+    @staticmethod
+    def _resolve_assertion_vars(a: Dict, var_store: Optional[Dict]) -> Dict:
+        """把断言里的 {{var:x}} 期望值替换成当前变量池的值。
+
+        CSV 数据驱动的典型用法：期望列 expect，下游用例断言 expected 写
+        {{var:expect}}，每行执行时用该行期望值判断该行响应。整串单占位符
+        走 resolve_str 的类型保真通道（int/dict 保持原类型）；变量缺失时
+        原样保留占位符，失败信息里能直接看出是哪个变量没接上。
+        """
+        if not var_store:
+            return a
+        out = dict(a)
+        for key in ("expected", "max_ms"):
+            val = out.get(key)
+            if isinstance(val, str) and "{{" in val:
+                try:
+                    out[key] = resolve_str(val, var_store)
+                except Exception:
+                    pass  # 解析异常保留原值，让断言按静态期望走
+        return out
+
+    def _run_assertions(self, resp, duration_ms: int, assertions: List[Dict],
+                        var_store: Optional[Dict] = None) -> List[Dict]:
         results = []
         for a in assertions:
+            a = self._resolve_assertion_vars(a, var_store)
             t = a.get("type")
             if t == "status_code":
                 expected = a.get("expected", 200)
                 actual = resp.status_code
-                results.append({"type": t, "expected": expected, "actual": actual, "passed": actual == expected})
+                # 宽松比较：CSV 行变量解出的期望值是字符串（"200"），严格 == 会误判
+                results.append({"type": t, "expected": expected, "actual": actual,
+                                "passed": self._flexible_equal(actual, expected)})
             elif t == "json_path":
                 results.append(self._eval_json_path(resp, a))
             elif t == "response_time":
                 max_ms = a.get("max_ms", 3000)
+                try:
+                    max_ms = float(max_ms)  # {{var:x}} 解出的阈值可能是字符串
+                except (TypeError, ValueError):
+                    results.append({"type": t, "max_ms": max_ms, "actual_ms": duration_ms,
+                                    "passed": False, "error": f"阈值不是数字：{max_ms}"})
+                    continue
                 results.append({"type": t, "max_ms": max_ms, "actual_ms": duration_ms, "passed": duration_ms <= max_ms})
             elif t == "header":
                 results.append(self._eval_header(resp, a))

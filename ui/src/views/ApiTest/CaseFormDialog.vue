@@ -241,7 +241,15 @@
       </el-form-item>
 
       <!-- 断言规则 -->
-      <el-form-item label="断言规则">
+      <el-form-item>
+        <template #label>
+          断言规则<HelpTip>
+            期望值支持 <code v-text="'{{var:列名}}'"></code>：绑定数据集按行执行时，<br />
+            逐行用该行 CSV 列值（或上游接口提取的变量）判断本接口响应。<br />
+            例：CSV 加一列 expect，下游用例 JSON Path 断言期望值写 <code v-text="'{{var:expect}}'"></code>，<br />
+            报告里每行展示「期望 vs 实际」与通过/失败，即参数↔结果对照的判断结果。
+          </HelpTip>
+        </template>
         <div style="width:100%">
           <div
             v-for="(row, i) in form.assertionRows" :key="i"
@@ -324,7 +332,7 @@
                 <el-input
                   v-else-if="!['exists','not_exists','not_empty'].includes(row.match_type)"
                   v-model="row.expected"
-                  :placeholder="row.match_type === 'regex' ? '正则，如 ^\\d+$' : '期望值'"
+                  :placeholder="row.match_type === 'regex' ? '正则，如 ^\\d+$' : '期望值，支持 {{var:列名}} 逐行对照'"
                   size="small" style="flex:1;min-width:0"
                 />
                 <span v-else style="font-size:12px;color:#c0c4cc;flex:1">（无需期望值）</span>

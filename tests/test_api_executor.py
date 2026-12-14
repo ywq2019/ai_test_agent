@@ -124,6 +124,84 @@ def test_run_assertions_empty_uses_2xx_fallback():
     assert results2[0]["passed"] is False
 
 
+# ── 断言期望值变量化（CSV 逐行对照）─────────────────────────────────────
+
+def test_assertion_expected_var_from_csv_row_pass():
+    """CSV 期望列逐行判断：该行 expect 命中下游响应即通过。"""
+    ex = _executor()
+    resp = _make_resp(200, {"data": {"answer": "北京"}})
+    a = {"type": "json_path", "path": "$.data.answer", "expected": "{{var:expect}}", "match_type": "equals"}
+    results = ex._run_assertions(resp, 100, [a], var_store={"expect": "北京"})
+    assert results[0]["passed"] is True
+    assert results[0]["expected"] == "北京"  # 报告里展示解析后的期望，不是占位符
+
+
+def test_assertion_expected_var_from_csv_row_fail():
+    """该行期望与实际不符即失败，期望/实际都落在结果里供对照展示。"""
+    ex = _executor()
+    resp = _make_resp(200, {"data": {"answer": "上海"}})
+    a = {"type": "json_path", "path": "$.data.answer", "expected": "{{var:expect}}", "match_type": "equals"}
+    results = ex._run_assertions(resp, 100, [a], var_store={"expect": "北京"})
+    assert results[0]["passed"] is False
+    assert results[0]["expected"] == "北京" and results[0]["actual"] == "上海"
+
+
+def test_assertion_expected_var_missing_keeps_placeholder():
+    """变量没接上时保留占位符原样：失败信息能直接看出是哪个变量缺了。"""
+    ex = _executor()
+    resp = _make_resp(200, {"code": 0})
+    a = {"type": "json_path", "path": "$.code", "expected": "{{var:expect}}", "match_type": "equals"}
+    results = ex._run_assertions(resp, 100, [a], var_store={})
+    assert results[0]["passed"] is False
+    assert results[0]["expected"] == "{{var:expect}}"
+
+
+def test_assertion_expected_var_type_preserved():
+    """上游提取的 int 变量整串占位符解析后保持原类型，equals 精确命中。"""
+    ex = _executor()
+    resp = _make_resp(200, {"count": 42})
+    a = {"type": "json_path", "path": "$.count", "expected": "{{var:n}}", "match_type": "equals"}
+    results = ex._run_assertions(resp, 100, [a], var_store={"n": 42})
+    assert results[0]["passed"] is True
+    assert results[0]["expected"] == 42 and isinstance(results[0]["expected"], int)
+
+
+def test_assertion_status_code_var_string_ok():
+    """CSV 行值全是字符串：状态码期望 "200" 也要判过，不能严格 == 误判。"""
+    ex = _executor()
+    resp = _make_resp(200, {})
+    results = ex._run_assertions(resp, 100, [{"type": "status_code", "expected": "{{var:code}}"}],
+                                 var_store={"code": "200"})
+    assert results[0]["passed"] is True
+
+
+def test_assertion_response_time_var_threshold_ok():
+    """响应时间阈值也支持变量：字符串 "1000" 转数值后比较，不抛 TypeError。"""
+    ex = _executor()
+    resp = _make_resp(200, {})
+    results = ex._run_assertions(resp, 500, [{"type": "response_time", "max_ms": "{{var:limit}}"}],
+                                 var_store={"limit": "1000"})
+    assert results[0]["passed"] is True
+
+
+def test_assertion_expected_var_mixed_text_contains():
+    """混合文本占位符：前缀-{{var:x}} 替换后走 contains 对照。"""
+    ex = _executor()
+    resp = _make_resp(200, {"msg": "订单号: ORD-8899 已创建"})
+    a = {"type": "json_path", "path": "$.msg", "expected": "ORD-{{var:oid}}", "match_type": "contains"}
+    results = ex._run_assertions(resp, 100, [a], var_store={"oid": "8899"})
+    assert results[0]["passed"] is True
+
+
+def test_assertion_no_var_store_static_behavior_unchanged():
+    """不传 var_store（普通单跑）时静态期望行为与旧版完全一致。"""
+    ex = _executor()
+    resp = _make_resp(200, {"code": 0})
+    a = {"type": "json_path", "path": "$.code", "expected": 0, "match_type": "equals"}
+    results = ex._run_assertions(resp, 100, [a])
+    assert results[0]["passed"] is True
+
+
 # ── _eval_json_path ───────────────────────────────────────────────────────────
 
 def test_eval_json_path_equals_pass():

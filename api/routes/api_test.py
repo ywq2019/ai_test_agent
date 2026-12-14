@@ -313,6 +313,40 @@ def _build_exec_segments(selected: list, datasets: dict) -> list:
     return segments
 
 
+def _exec_blocks(segments: list) -> list:
+    """把执行段分成运行块：连续行段一块（行间无依赖可并行），普通段各自一块
+    （批次共享变量语义须串行）。块序即段序，返回 [[段下标, ...], ...]。"""
+    blocks, cur = [], []
+    for i, seg in enumerate(segments):
+        if seg[1] is not None:
+            cur.append(i)
+            continue
+        if cur:
+            blocks.append(cur)
+            cur = []
+        blocks.append([i])
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
+async def _run_exec_blocks(segments: list, run_seg, concurrency: int) -> None:
+    """按块序运行：块内连续行段按 concurrency 并行（行内串跑由 run_seg 保证），
+    普通段块等前块跑完再跑，共享变量批次语义与报告段序都不变。
+    concurrency=1 时信号量 FIFO，执行序与旧版串行完全一致。"""
+    sem = asyncio.Semaphore(max(1, int(concurrency or 1)))
+
+    async def _guarded(i):
+        async with sem:
+            await run_seg(i)
+
+    for block in _exec_blocks(segments):
+        if len(block) == 1:
+            await _guarded(block[0])
+        else:
+            await asyncio.gather(*(_guarded(i) for i in block))
+
+
 def _report_dict(r: ApiTestReport) -> dict:
     return {
         "id": r.id, "project_id": r.project_id, "project_name": r.project_name,
@@ -1913,6 +1947,9 @@ async def execute_api_cases(
             }
     segments = _build_exec_segments(cases, datasets)
     row_segments = [s for s in segments if s[1] is not None]
+    # 行间并发：行内下游链仍串跑（变量接力是硬依赖），行与行变量池独立可并行；
+    # 默认 1 保持旧串行行为，前端传 row_concurrency 提升，上限 10 防把靶机打挂
+    row_concurrency = max(1, min(int(data.get("row_concurrency") or 1), 10))
     project_name = proj.name
     username = current_user.username
 
@@ -1936,19 +1973,27 @@ async def execute_api_cases(
                 failed, pass_rate = summary["failed"], summary["pass_rate"]
             else:
                 # 共享 ctx：整个执行复用一个 HTTP 客户端、前置登录只跑一次，
-                # 行与行之间局部变量互不串（第 1 行提取的 taskId 不会漏进第 2 行）
+                # 行与行之间局部变量互不串（第 1 行提取的 taskId 不会漏进第 2 行）；
+                # 连续行段按 row_concurrency 行间并行，普通段原位串行
                 total_units = sum(1 for seg in segments for c in seg[0] if c.get("enabled", True))
                 done = 0
-                all_results = []
-                row_seen = {}   # (dataset_id, 链根用例 id) → 已跑到第几行
+                slot_results = [None] * len(segments)   # 按段下标收结果：并行完成序不定，报告仍按段序
+                # 行号按段序预分配：并行时第 2 行可能先跑完，行号不能靠完成序计数
+                row_seen = {}
+                seg_meta = []
+                for seg_cases, row, ds_id in segments:
+                    ri, n_rows = 0, 0
+                    if row is not None:
+                        key = (ds_id, seg_cases[0].get("id"))
+                        ri = row_seen.get(key, 0) + 1
+                        row_seen[key] = ri
+                        n_rows = len(datasets[ds_id]["rows"])
+                    seg_meta.append((ri, n_rows))
+
                 async with api_executor.shared_context(proj_dict) as ctx:
-                    for seg_cases, row, ds_id in segments:
-                        ri, n_rows = 0, 0
-                        if row is not None:
-                            key = (ds_id, seg_cases[0].get("id"))
-                            ri = row_seen.get(key, 0) + 1
-                            row_seen[key] = ri
-                            n_rows = len(datasets[ds_id]["rows"])
+                    async def _run_seg(idx):
+                        seg_cases, row, ds_id = segments[idx]
+                        ri, n_rows = seg_meta[idx]
 
                         async def seg_cb(p, _ri=ri, _n=n_rows):
                             nonlocal done
@@ -1978,6 +2023,7 @@ async def execute_api_cases(
                             ctx=ctx,
                         )
                         # 行段每条结果打标行号 / 数据集，报告对照模块按此分组
+                        tagged = []
                         for result in summary["results"]:
                             if row is not None:
                                 result["_csv_row"] = row
@@ -1985,7 +2031,11 @@ async def execute_api_cases(
                                 result["_row_index"] = ri   # 保留旧字段，已存报告的前端不报错
                                 result["dataset_id"] = ds_id
                                 result["row_total"] = n_rows
-                            all_results.append(result)
+                            tagged.append(result)
+                        slot_results[idx] = tagged
+
+                    await _run_exec_blocks(segments, _run_seg, row_concurrency)
+                all_results = [r for slot in slot_results for r in (slot or [])]
 
                 total = len(all_results)
                 passed = sum(1 for r in all_results if r.get("status") == "passed")
@@ -2078,6 +2128,8 @@ async def execute_api_cases(
             part = f"「{root.get('name')}」绑定数据集「{ds['name']}」共 {len(ds['rows'])} 行，将按行遍历"
             if len(seg_cases) > 1:
                 part += f"（已联动下游：{' → '.join(c.get('name') or '' for c in seg_cases)}，变量行内接力）"
+            if row_concurrency > 1:
+                part += f"，行间并行（并发 {row_concurrency}）"
             if ds.get("cap_note"):
                 part += f"（{ds['cap_note']}）"
             parts.append(part)

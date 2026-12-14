@@ -263,9 +263,17 @@
                     <template #title>
                       <span style="font-size:12px;font-weight:normal;line-height:1.6">
                         {{ boundSelectedCases.map(c => `「${c.name}」`).join('、') }}已绑定数据集，
-                        执行时自动按行遍历；勾选的下游依赖用例每行串跑、变量行内接力
+                        执行时自动按行遍历；行内下游依赖串跑、变量行内接力，行与行按并发数并行
                       </span>
                     </template>
+                    <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap">
+                      <span style="font-size:12px;color:#909399">行间并发</span>
+                      <el-select v-model="rowConcurrency" size="small" style="width:104px">
+                        <el-option label="1（串行）" :value="1" />
+                        <el-option v-for="n in [2, 3, 5, 8, 10]" :key="n" :label="`${n} 行并行`" :value="n" />
+                      </el-select>
+                      <span style="font-size:12px;color:#c0c4cc">靶接口限流时请调小</span>
+                    </div>
                   </el-alert>
                   <!-- 环境切换（有多环境配置时显示） -->
                   <el-select v-if="currentProject?.environments?.length"
@@ -1609,6 +1617,7 @@ onBeforeUnmount(stopGenPoll)
 // ── 单测执行 ──
 const executing = ref(false)
 const selectedEnv = ref('')  // 执行时选择的环境名，空=使用项目默认 Base URL
+const rowConcurrency = ref(3)  // CSV 行间并发：行内下游链仍串跑，行与行无依赖可并行
 const importing = ref(false)
 
 const handleImportFile = async (file) => {
@@ -2426,6 +2435,8 @@ const executeSelected = async () => {
       : null
     const payload = { case_ids: ids }
     if (envObj?.base_url) payload.env_base_url = envObj.base_url
+    // 绑了数据集才传行间并发：普通批量执行仍是批次共享变量的串行语义
+    if (boundSelectedCases.value.length) payload.row_concurrency = rowConcurrency.value
     const res = await apiTestApi.executeCases(currentProject.value.id, payload)
     // 绑定了数据集时后端会带回「按行遍历 + 联动下游」的 hint，顶出来让用户知道结果数为什么变多
     if (res?.message && res.message !== '执行任务已启动') ElMessage.success(res.message)
