@@ -668,6 +668,9 @@ class ApiExecutor:
                     f"{poll_info['path']} 仍未达到期望值 {poll_info['expect']!r}"
                 )
                 error_msg = f"{error_msg}; {timeout_note}" if error_msg else timeout_note
+                # 轮询期望未达成即用例失败：只写 error 不改 status 会让报告
+                # 通过率 100% 却满屏超时，失败被藏进备注里没人看见
+                passed = False
             # ── 变量提取（支持 scope: local / global） ───────────────────────
             extracted_vars: Dict = {}
             for ve in (case.get("var_extracts") or []):

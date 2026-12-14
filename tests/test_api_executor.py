@@ -445,3 +445,50 @@ def test_shared_context_setup_not_rerun_on_second_call():
     assert len(setup_runs) == 1
     assert len(client.calls) == 3
     assert client.closed is True
+
+
+# ── 容器保真端到端：JSON 文本变量进 body 仍须是字符串 ─────────────────────
+
+def test_run_case_json_text_var_stays_string_in_body():
+    """③ 的 userPrompt 整体引用 ② 提取的 JSON 文本：发出去必须仍是字符串，
+    转成对象服务端必报 Invalid Parameter（实测事故回归）。"""
+    ex = _executor()
+    client = _FakeClient()
+    content = '{\n  "seo_title": "x"\n}'
+    case = {"id": 1, "name": "校验", "method": "POST", "path": "/p",
+            "body_type": "json", "body": {"userPrompt": "{{var:dev_content}}"},
+            "assertions": [{"type": "status_code", "expected": 200}]}
+    r = asyncio.run(ex._run_case(client, "http://svc", case, {}, {},
+                                 var_store={"dev_content": content}))
+    sent = client.calls[0][2]["json"]
+    assert isinstance(sent["userPrompt"], str)
+    assert sent["userPrompt"] == content
+    assert r["status"] == "passed"
+
+
+# ── 轮询超时 = 用例失败（不能只写备注不改 status）─────────────────────
+
+def test_poll_timeout_marks_case_failed():
+    ex = _executor()
+    client = _FakeClient(json_data={"result": {"status": "running"}})
+    case = {"id": 1, "name": "等done", "method": "POST", "path": "/q",
+            "assertions": [{"type": "status_code", "expected": 200}],
+            "poll_config": {"path": "$.result.status", "mode": "equals",
+                            "expect": "done", "interval_ms": 200, "max_wait_ms": 600}}
+    r = asyncio.run(ex._run_case(client, "http://svc", case, {}, {}))
+    assert r["poll"]["satisfied"] is False
+    assert r["poll"]["attempts"] >= 2
+    assert r["status"] == "failed"
+    assert "轮询超时" in r["error"]
+
+
+def test_poll_satisfied_keeps_passed():
+    ex = _executor()
+    client = _FakeClient(json_data={"result": {"status": "done"}})
+    case = {"id": 1, "name": "等done", "method": "POST", "path": "/q",
+            "assertions": [{"type": "status_code", "expected": 200}],
+            "poll_config": {"path": "$.result.status", "mode": "equals",
+                            "expect": "done", "interval_ms": 200, "max_wait_ms": 600}}
+    r = asyncio.run(ex._run_case(client, "http://svc", case, {}, {}))
+    assert r["poll"]["satisfied"] is True
+    assert r["status"] == "passed"

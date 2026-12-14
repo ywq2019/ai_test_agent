@@ -138,6 +138,47 @@ def test_resolve_str_no_inference_when_mixed():
     assert isinstance(result, str)
 
 
+# ── 容器保真：JSON 文本字符串不能被转成对象/数组 ────────────────────────
+# 实测事故：② 提取的 content 是 JSON 格式文本，③ 的 userPrompt 整体引用它时
+# 被 json.loads 转成 dict 发出去，服务端按字符串校验报 Invalid Parameter。
+
+def test_whole_var_json_object_text_stays_string():
+    from skills.param_resolver import resolve_str
+    content = '{\n  "seo_title": "x",\n  "meta_description": "y"\n}'
+    result = resolve_str("{{var:dev_content}}", var_store={"dev_content": content})
+    assert isinstance(result, str)
+    assert result == content
+
+
+def test_whole_var_json_array_text_stays_string():
+    from skills.param_resolver import resolve_str
+    result = resolve_str("{{var:ids}}", var_store={"ids": '[1, 2, 3]'})
+    assert result == "[1, 2, 3]"
+
+
+def test_whole_var_scalar_inference_kept():
+    """标量转型是旧行为（CSV page=123 当数字发），容器保真不能波及它。"""
+    from skills.param_resolver import resolve_str
+    assert resolve_str("{{var:n}}", var_store={"n": "42"}) == 42
+    assert resolve_str("{{var:b}}", var_store={"b": "true"}) is True
+
+
+def test_whole_var_with_spaces_json_text_stays_string():
+    """前后带空格不走快通道，通用路径的推断也须同口径保真。"""
+    from skills.param_resolver import resolve_str
+    content = '{"a": 1}'
+    result = resolve_str(" {{var:c}} ", var_store={"c": content})
+    assert isinstance(result, str)
+    assert content in result
+
+
+def test_typed_dict_value_passes_through():
+    """:json 类型列存的就是 dict，整体引用时按原类型传，不受容器保真影响。"""
+    from skills.param_resolver import resolve_str
+    cfg = {"a": 1}
+    assert resolve_str("{{var:cfg}}", var_store={"cfg": cfg}) == cfg
+
+
 # ── 测试 resolve_obj 递归解析 ─────────────────────────────────────────────────
 
 def test_resolve_obj_dict():

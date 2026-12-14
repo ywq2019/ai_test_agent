@@ -180,22 +180,13 @@
                       <el-icon><Delete /></el-icon>
                     </el-button>
                   </el-tooltip>
-                  <el-tooltip content="更多（CSV 数据驱动）" placement="top" :show-after="400">
+                  <el-tooltip content="更多" placement="top" :show-after="400">
                     <el-dropdown trigger="click" placement="bottom-end">
                       <el-button size="small" plain circle>
                         <el-icon><More /></el-icon>
                       </el-button>
                       <template #dropdown>
                         <el-dropdown-menu>
-                          <el-dropdown-item @click="openDataDrivenDialog(row)">
-                            <div style="display:flex;align-items:flex-start;gap:6px;padding:0 2px">
-                              <el-icon style="margin-top:3px"><List /></el-icon>
-                              <div style="line-height:1.35">
-                                <div>CSV 数据驱动</div>
-                                <div style="font-size:11px;color:#909399">上传 CSV，每行数据跑一次本用例</div>
-                              </div>
-                            </div>
-                          </el-dropdown-item>
                           <el-dropdown-item @click="goMockFromCase(row)">
                             <div style="display:flex;align-items:flex-start;gap:6px;padding:0 2px">
                               <el-icon style="margin-top:3px"><MagicStick /></el-icon>
@@ -231,6 +222,8 @@
                     </el-tag>
                   </div>
                   <div class="select-actions">
+                    <span class="select-action-link" @click="openDatasetMgmt">数据集</span>
+                    <span class="select-action-sep">|</span>
                     <span class="select-action-link" @click="selectAllUnit">全选</span>
                     <span class="select-action-sep">|</span>
                     <span class="select-action-link muted" @click="selectedUnitCases = []">清空</span>
@@ -256,12 +249,24 @@
                         <div class="case-cell">
                           <el-tag :type="methodColor(row.method)" size="small" class="method-tag">{{ row.method }}</el-tag>
                           <span class="case-name">{{ row.name }}</span>
+                          <el-tooltip v-if="row.dataset_id" :content="dsNameOf(row.dataset_id) + '，执行时自动按行遍历'" placement="top" :show-after="200">
+                            <el-tag size="small" type="success" effect="plain" style="margin-left:4px;flex-shrink:0">CSV</el-tag>
+                          </el-tooltip>
                         </div>
                       </template>
                     </template>
                   </el-table-column>
                 </el-table>
                 <div class="exec-btn-wrap">
+                  <!-- 绑定了数据集的勾选项：执行前说清会自动按行遍历，免得结果数对不上勾选数让人困惑 -->
+                  <el-alert v-if="boundSelectedCases.length" type="info" :closable="false" show-icon style="margin-bottom:8px">
+                    <template #title>
+                      <span style="font-size:12px;font-weight:normal;line-height:1.6">
+                        {{ boundSelectedCases.map(c => `「${c.name}」`).join('、') }}已绑定数据集，
+                        执行时自动按行遍历；勾选的下游依赖用例每行串跑、变量行内接力
+                      </span>
+                    </template>
+                  </el-alert>
                   <!-- 环境切换（有多环境配置时显示） -->
                   <el-select v-if="currentProject?.environments?.length"
                     v-model="selectedEnv" clearable placeholder="默认环境"
@@ -558,7 +563,7 @@
                 <span v-if="row.report_type === 'load' && row.summary">
                   TPS {{ row.summary.avg_tps }} | 均值 {{ row.summary.avg_ms }}ms | P95 {{ row.summary.p95_ms }}ms
                 </span>
-                <span v-else-if="row.report_type === 'data_driven' && row.summary">
+                <span v-else-if="(row.report_type === 'data_driven' || row.summary?.source === 'dataset') && row.summary">
                   {{ row.summary.rows }} 行数据 | {{ (row.summary.columns || []).length }} 列<span v-if="row.summary.delay_ms"> | 间隔 {{ row.summary.delay_ms }}ms</span>
                 </span>
                 <span v-else style="color:#999;font-size:12px">—</span>
@@ -961,7 +966,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
           <el-descriptions-item label="失败">
             <span :style="selectedReport.failed > 0 ? 'color:#f56c6c' : ''">{{ selectedReport.failed }}</span>
           </el-descriptions-item>
-          <template v-if="selectedReport.report_type === 'data_driven' && selectedReport.summary">
+          <template v-if="(selectedReport.report_type === 'data_driven' || selectedReport.summary?.source === 'dataset') && selectedReport.summary">
             <el-descriptions-item label="数据来源">
               <template v-if="selectedReport.summary.source === 'dataset'">
                 <el-tag size="small" type="success">已入库数据集</el-tag>
@@ -973,8 +978,8 @@ async def create_order(user_id: int, product_id: int, quantity: int):
             <el-descriptions-item label="数据列">
               <span style="font-family:monospace;font-size:12px">{{ colLabels(selectedReport.summary.columns, selectedReport.summary.types) || '—' }}</span>
             </el-descriptions-item>
-            <el-descriptions-item label="文件编码">{{ selectedReport.summary.encoding || '—' }}</el-descriptions-item>
-            <el-descriptions-item label="行间隔">{{ selectedReport.summary.delay_ms || 0 }} ms</el-descriptions-item>
+            <el-descriptions-item v-if="selectedReport.report_type === 'data_driven'" label="文件编码">{{ selectedReport.summary.encoding || '—' }}</el-descriptions-item>
+            <el-descriptions-item v-if="selectedReport.report_type === 'data_driven'" label="行间隔">{{ selectedReport.summary.delay_ms || 0 }} ms</el-descriptions-item>
             <el-descriptions-item v-if="selectedReport.summary.cap_note" label="行数口径">
               <span style="color:#e6a23c">{{ selectedReport.summary.cap_note }}</span>
             </el-descriptions-item>
@@ -1002,7 +1007,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
           </template>
         </el-descriptions>
 
-        <!-- 参数 ↔ 结果对照：数据驱动报告专属，每行 CSV 参数与该行跑出的接口结果一一对应 -->
+        <!-- 参数 ↔ 结果对照：数据驱动报告与绑定了数据集的单测报告都适用，每行 CSV 参数与该行结果一一对应 -->
         <template v-if="csvRowGroups.length">
           <div style="font-weight:600;margin:4px 0 8px;font-size:13px">
             参数 ↔ 结果对照
@@ -1016,7 +1021,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
               style="margin-right:4px">{{ i + 1 }}. {{ n }}</el-tag>
           </div>
           <el-table :data="csvRowGroups" size="small" max-height="420" stripe
-            :row-key="(g) => `${selectedReport.id}_row_${g.row_index}`">
+            :row-key="(g) => `${selectedReport.id}_row_${g.dataset_id ?? ''}_${g.row_index}`">
             <el-table-column type="expand">
               <template #default="{ row }">
                 <el-table :data="row.results" size="small" border>
@@ -1084,11 +1089,12 @@ async def create_order(user_id: int, product_id: int, quantity: int):
               </template>
             </el-table-column>
             <el-table-column prop="case_name" label="用例" min-width="180" show-overflow-tooltip />
-            <el-table-column v-if="selectedReport.report_type === 'data_driven'" label="数据行" width="80" align="center">
+            <el-table-column v-if="reportHasCsvRows" label="数据行" width="80" align="center">
               <template #default="{ row }">
-                <el-tooltip :content="csvRowText(row)" placement="top" :show-after="200">
+                <el-tooltip v-if="row.row_index" :content="csvRowText(row)" placement="top" :show-after="200">
                   <span style="display:inline-block;padding:0 6px;border-radius:9px;background:#ecf5ff;color:#409eff;font-size:11px;font-weight:600;line-height:18px">#{{ row.row_index }}</span>
                 </el-tooltip>
+                <span v-else style="color:#bbb">—</span>
               </template>
             </el-table-column>
             <el-table-column prop="status_code" label="状态码" width="80" />
@@ -1133,117 +1139,6 @@ async def create_order(user_id: int, product_id: int, quantity: int):
       </template>
     </el-dialog>
 
-    <!-- CSV 数据驱动：数据源（临时上传 / 已入库数据集）+ 行间隔 + 首尾空格保留 -->
-    <el-dialog v-model="dataDrivenDialogVisible" title="CSV 数据驱动执行" width="560px">
-      <div v-if="dataDrivenCase" style="margin-bottom:10px;font-size:13px;color:#606266">
-        用例：<el-tag :type="methodColor(dataDrivenCase.method)" size="small">{{ dataDrivenCase.method }}</el-tag>
-        <span style="margin-left:6px">{{ dataDrivenCase.name }}</span>
-      </div>
-      <el-alert v-if="dataDrivenForm.source === 'upload'" type="info" :closable="false" show-icon
-        style="margin-bottom:12px">
-        <template #title>
-          <span style="font-size:12px;font-weight:normal;line-height:1.6">
-            怎么用：先编辑本用例，在 path / params / headers / body 里埋 <code>{{ csvVarHint }}</code> 占位符，
-            比如 path 写 <code>{{ csvPathExample }}</code>；CSV 首行的列名（如 <code>uid</code>）要和占位符对应，
-            每数据行替换并执行一次
-          </span>
-        </template>
-      </el-alert>
-      <el-form label-width="86px" size="small">
-        <el-form-item label="数据源">
-          <el-radio-group v-model="dataDrivenForm.source">
-            <el-radio-button value="upload">上传 CSV</el-radio-button>
-            <el-radio-button value="dataset">已存数据集</el-radio-button>
-          </el-radio-group>
-          <el-button v-if="dataDrivenForm.source === 'dataset'" link type="primary" size="small"
-            style="margin-left:10px" @click="openDatasetMgmt">管理数据集</el-button>
-        </el-form-item>
-      </el-form>
-
-      <el-upload v-if="dataDrivenForm.source === 'upload'" v-model:file-list="dataDrivenFiles"
-        :auto-upload="false" :limit="1" accept=".csv" drag style="margin-bottom:10px">
-        <el-icon class="el-icon--upload"><Upload /></el-icon>
-        <div class="el-upload__text">把 CSV 拖到此处，或<em>点击选择</em></div>
-        <template #tip>
-          <div style="font-size:12px;color:#909399;line-height:1.7;margin-top:6px">
-            所有行共用一个连接、前置登录只跑一次
-            <div>列名带后缀可转型：<code style="font-family:monospace">{{ csvTypeHint }}</code>，
-              不写后缀一律按文本发出（和旧 CSV 完全一致）</div>
-            <div>file 列每行能带不同文件，单元格写：<code style="font-family:monospace">{{ csvFileHint }}</code></div>
-          </div>
-        </template>
-      </el-upload>
-
-      <!-- 已入库数据集：定时任务与测试计划用的就是这份，选它等于“和 CI 跑同一批数据” -->
-      <template v-else>
-        <div style="display:flex;gap:8px;margin-bottom:8px">
-          <el-select v-model="dataDrivenForm.dataset_id" filterable placeholder="选择一个已入库的数据集"
-            :loading="datasetsLoading" style="flex:1">
-            <el-option v-for="d in datasets" :key="d.id" :label="d.name" :value="d.id">
-              <span style="float:left">{{ d.name }}</span>
-              <span style="float:right;color:#909399;font-size:12px">{{ d.row_count }} 行 · {{ (d.columns || []).length }} 列</span>
-            </el-option>
-          </el-select>
-          <el-button :icon="Refresh" @click="loadDatasets" />
-        </div>
-        <div v-if="selectedDataset" style="font-size:12px;color:#606266;line-height:1.8">
-          <div>列名：<code style="font-family:monospace">{{ colLabels(selectedDataset.columns, selectedDataset.types) || '—' }}</code></div>
-          <div v-if="selectedDataset.row_count !== selectedDataset.source_rows" style="color:#e6a23c">
-            入库时只保留了 {{ selectedDataset.row_count }} 行（源文件 {{ selectedDataset.source_rows }} 行）
-          </div>
-          <div v-else>共 {{ selectedDataset.row_count }} 行，来自 {{ selectedDataset.source_file || '—' }}</div>
-        </div>
-        <div v-else-if="dataDrivenForm.dataset_id" style="font-size:12px;color:#e6a23c">
-          所选数据集不在当前列表里，可能已被别的用例引用着删不掉，执行时会报“不存在”
-        </div>
-        <div v-else-if="!datasets.length" style="font-size:12px;color:#909399;line-height:1.7">
-          还没有可复用的数据集。用“上传 CSV”并勾选“存为数据集”，入库后这里就能选到，
-          测试计划步骤与定时任务也能引用同一份数据。
-        </div>
-      </template>
-
-      <el-form label-width="86px" size="small">
-        <el-form-item v-if="dataDrivenForm.source === 'upload'" label="存为数据集">
-          <el-checkbox v-model="dataDrivenForm.save_as_dataset">把本次 CSV 存入数据集库</el-checkbox>
-          <el-checkbox v-model="dataDrivenForm.set_default" :disabled="!dataDrivenForm.save_as_dataset">
-            设为本用例默认数据集
-          </el-checkbox>
-          <div style="font-size:12px;color:#909399;line-height:1.6">
-            存入后不依赖上传文件，定时任务 / CI 触发计划时才能跑到这份数据；默认数据集还允许计划步骤不绑数据直接继承
-          </div>
-        </el-form-item>
-        <el-form-item v-else-if="dataDrivenCase && dataDrivenForm.dataset_id" label="默认数据集">
-          <el-checkbox v-model="dataDrivenForm.set_default">把所选数据集设为本用例默认</el-checkbox>
-        </el-form-item>
-        <el-form-item label="行间隔">
-          <el-input-number v-model="dataDrivenForm.delay_ms" :min="0" :max="5000" :step="100"
-            controls-position="right" style="width:140px" />
-          <span style="margin-left:8px;font-size:12px;color:#909399">ms，接口有频控时再用，0 = 不等待</span>
-        </el-form-item>
-        <el-form-item label="保留空格">
-          <el-switch v-model="dataDrivenForm.keep_spaces" :disabled="dataDrivenForm.source === 'dataset'" />
-          <span style="margin-left:8px;font-size:12px;color:#909399">
-            {{ dataDrivenForm.source === 'dataset'
-              ? '已入库的行在上传时就定好了，要改重新上传一份'
-              : '测 “ admin” 这类首尾空格边界值时打开' }}
-          </span>
-        </el-form-item>
-        <el-form-item label="联动下游">
-          <el-switch v-model="dataDrivenForm.include_downstream" />
-          <span style="margin-left:8px;font-size:12px;color:#909399">
-            每行数据按依赖顺序串跑本用例与依赖它的下游用例（前置引用链），提取变量行内接力
-          </span>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="dataDrivenDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="dataDrivenSubmitting || executing"
-          :disabled="!dataDrivenReady" @click="submitDataDriven">
-          开始执行
-        </el-button>
-      </template>
-    </el-dialog>
-
     <!-- 数据集管理：看列名与预览行、删掉没人用的（被引用时后端会拦住并列出去处） -->
     <el-dialog v-model="datasetMgmtVisible" title="数据集管理" width="820px" destroy-on-close>
       <div style="margin-bottom:10px;display:flex;align-items:center;gap:10px">
@@ -1253,7 +1148,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
         <el-button size="small" :icon="Refresh" @click="loadDatasets" style="margin-left:auto">刷新</el-button>
       </div>
       <el-table :data="datasets" size="small" stripe max-height="360" v-loading="datasetsLoading"
-        empty-text="暂无数据集，在数据驱动弹窗里勾选“存为数据集”即可入库">
+        empty-text="暂无数据集，在用例编辑弹窗的「数据集」项里上传 CSV 即可入库">
         <el-table-column prop="name" label="名称" min-width="150" show-overflow-tooltip />
         <el-table-column label="列" width="70" align="center">
           <template #default="{ row }">{{ (row.columns || []).length }}</template>
@@ -1364,7 +1259,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Edit, Delete, MagicStick, VideoPlay, Refresh, Loading, View, Document, DocumentAdd, WarningFilled, Warning, SuccessFilled, CircleCloseFilled, ArrowRight, Upload, List, More, CopyDocument } from '@element-plus/icons-vue'
+import { Plus, Edit, Delete, MagicStick, VideoPlay, Refresh, Loading, View, Document, DocumentAdd, WarningFilled, Warning, SuccessFilled, CircleCloseFilled, ArrowRight, Upload, More, CopyDocument } from '@element-plus/icons-vue'
 import { apiTestApi, scriptApi, gvarApi, downloadPdf } from '../api'
 import { useRouter } from 'vue-router'
 import { marked } from 'marked'
@@ -1738,25 +1633,18 @@ const handleImportFile = async (file) => {
   return false  // 阻止 el-upload 自动上传
 }
 
-// CSV 数据驱动：数据源可以是临时候选文件，也可以是已入库的数据集
-const dataDrivenDialogVisible = ref(false)
-const dataDrivenCase = ref(null)
-const dataDrivenFiles = ref([])
-const dataDrivenForm = reactive({
-  source: 'upload', dataset_id: null, delay_ms: 0, keep_spaces: false,
-  save_as_dataset: false, set_default: false, include_downstream: false,
-})
-const dataDrivenSubmitting = ref(false)
+// 数据集：绑定在用例上（用例编辑弹窗里选择/上传），单测执行自动按行遍历；这里只留管理弹窗的状态
 const datasets = ref([])
 const datasetsLoading = ref(false)
 const datasetMgmtVisible = ref(false)
 const datasetPreview = ref(null)
 
-// 模板里不能直接写嵌套的 {{ }}，会被编译器提前截断，所以放到脚本里当常量
-const csvVarHint = '{{var:列名}}'
-const csvPathExample = '/api/user/{{var:uid}}'
-const csvTypeHint = 'uid:int · price:float · flag:bool · cfg:json · code:str · v:null · doc:file'
-const csvFileHint = "3 · att:3:a.pdf · gen:2m · {{file_of_size('2m')}}"
+// 勾选里绑定了数据集的用例：执行按钮上方提示会自动按行遍历
+const boundSelectedCases = computed(() => selectedUnitCases.value.filter(c => c.dataset_id))
+const dsNameOf = (id) => {
+  const d = datasets.value.find(x => x.id === id)
+  return d ? `数据集：${d.name}（${d.row_count} 行）` : `数据集 #${id}`
+}
 
 // 显示列名时带上类型后缀：那才是用户真写进 CSV 表头的样子，只显裸名会让人以为后缀没生效
 const colLabel = (name, types) => {
@@ -1772,12 +1660,6 @@ const cellText = (v) => {
   return String(v)
 }
 const previewCell = (_row, _col, val) => cellText(val)
-
-const selectedDataset = computed(
-  () => datasets.value.find(d => d.id === dataDrivenForm.dataset_id) || null)
-const dataDrivenReady = computed(() => dataDrivenForm.source === 'upload'
-  ? dataDrivenFiles.value.length > 0
-  : !!dataDrivenForm.dataset_id)
 
 const loadDatasets = async () => {
   if (!currentProject.value) return
@@ -1816,7 +1698,6 @@ const removeDataset = async (row) => {
   try {
     await apiTestApi.deleteDataset(row.id)
     ElMessage.success('已删除')
-    if (dataDrivenForm.dataset_id === row.id) dataDrivenForm.dataset_id = null
     if (datasetPreview.value?.id === row.id) datasetPreview.value = null
     loadDatasets()
   } catch (e) {
@@ -1825,23 +1706,6 @@ const removeDataset = async (row) => {
       ? e.response.data.detail
       : '删除失败：' + (e?.response?.data?.detail || e?.message || ''))
   }
-}
-
-const openDataDrivenDialog = (row) => {
-  if (!currentProject.value) return
-  dataDrivenCase.value = row
-  dataDrivenFiles.value = []
-  // 用例已绑默认数据集时直接预选，不然用户根本看不出来不传文件也能跑
-  dataDrivenForm.source = row.dataset_id ? 'dataset' : 'upload'
-  dataDrivenForm.dataset_id = row.dataset_id || null
-  dataDrivenForm.save_as_dataset = false
-  dataDrivenForm.set_default = false
-  dataDrivenForm.delay_ms = 0
-  dataDrivenForm.keep_spaces = false
-  dataDrivenForm.include_downstream = false
-  datasetPreview.value = null
-  dataDrivenDialogVisible.value = true
-  loadDatasets()
 }
 
 // 转为 Mock：把当前用例的接口定义存入 sessionStorage，跳到 Mock 页自动打开 AI 生成对话框（kind=case）
@@ -1861,89 +1725,11 @@ const goMockFromCase = (row) => {
   router.push('/mock')
 }
 
-const submitDataDriven = async () => {
-  // :auto-upload="false" 时 el-upload 给的是包装对象，真实 File 在 .raw
-  const rawFile = dataDrivenFiles.value[0]?.raw
-  if (!currentProject.value || !dataDrivenCase.value) return
-  if (dataDrivenForm.source === 'upload' && !rawFile) {
-    ElMessage.warning('请先选择 CSV 文件')
-    return
-  }
-  if (dataDrivenForm.source === 'dataset' && !dataDrivenForm.dataset_id) {
-    ElMessage.warning('请选择一个已入库的数据集')
-    return
-  }
-  dataDrivenSubmitting.value = true
-  executing.value = true
-  execProgress.value = 0
-  execResults.value = []
-  activeTab.value = 'unit'
-  // 先等 WebSocket 握手完成再发执行请求，避免执行结果早于连接建立而丢失
-  const ok = await connectWs(`api_exec_${currentProject.value.id}`)
-  if (!ok) {
-    executing.value = false
-    dataDrivenSubmitting.value = false
-    ElMessage.error('WebSocket 连接失败，无法接收执行进度')
-    return
-  }
-  try {
-    const formData = new FormData()
-    let runDatasetId = dataDrivenForm.dataset_id
-    if (dataDrivenForm.source === 'dataset') {
-      formData.append('dataset_id', runDatasetId)
-    } else if (dataDrivenForm.save_as_dataset) {
-      // 先入库再按 dataset_id 跑：保证“存下来的行”和“跑出去的行”是同一份，
-      // 不会出现报告写着用了数据集、实际用的是内存里另一份流
-      const ds = await apiTestApi.uploadDataset(rawFile, {
-        projectId: currentProject.value.id, keepSpaces: dataDrivenForm.keep_spaces,
-      })
-      runDatasetId = ds?.id
-      formData.append('dataset_id', runDatasetId)
-      // 后缀写错不会报错执行，只会默默按文本发出去，所以入库后马上把转型失败的格子顶出来
-      if (ds?.cast_error_total) {
-        const sample = (ds.cast_errors || []).slice(0, 3)
-          .map(e => `第${e.row}行 ${e.column}：${e.reason}`).join('；')
-        ElMessage.warning({
-          message: `${ds.cast_error_total} 个单元格按类型后缀转型失败，已保留原文本发出。` +
-            (sample ? ` ${sample}` : '') + (ds.cast_error_total > 3 ? ' …' : ''),
-          duration: 8000,
-        })
-      }
-    } else {
-      formData.append('file', rawFile)
-    }
-    formData.append('delay_ms', dataDrivenForm.delay_ms || 0)
-    formData.append('keep_spaces', dataDrivenForm.keep_spaces ? 'true' : 'false')
-    formData.append('include_downstream', dataDrivenForm.include_downstream ? 'true' : 'false')
-    const res = await apiTestApi.dataDrivenExecute(currentProject.value.id, dataDrivenCase.value.id, formData)
-    // 后端会带回行数、截断、列名规范化提示，不能只写死一句「已启动」
-    ElMessage.success(res?.message || '数据驱动执行已启动，请查看执行结果')
-    dataDrivenDialogVisible.value = false
-    if (runDatasetId && dataDrivenForm.set_default) {
-      try {
-        await apiTestApi.updateCase(dataDrivenCase.value.id, { dataset_id: runDatasetId })
-        // 就地同步行数据，否则重开弹窗还是旧值，得等一轮列表重拉才对上
-        dataDrivenCase.value.dataset_id = runDatasetId
-        ElMessage.success('已设为本用例默认数据集')
-      } catch (e) {
-        ElMessage.warning('执行已启动，但默认数据集没绑上：' + (e?.response?.data?.detail || e?.message || ''))
-      }
-    }
-    loadDatasets()
-  } catch (e) {
-    executing.value = false
-    disconnectWs()
-    ElMessage.error('启动失败：' + (e?.response?.data?.detail || e?.message || ''))
-  } finally {
-    dataDrivenSubmitting.value = false
-  }
-}
-
 const execProgress = ref(0)
 const execStage = ref('')
 const lastExecStatus = ref('')
 const execResults = ref([])
-// 只有数据驱动的结果才带 row_index，非数据驱动时不占一列
+// 只有按行遍历的结果才带 row_index（数据驱动 / 绑定了数据集的单测），否则不占一列
 const hasCsvRows = computed(() => execResults.value.some(r => r.row_index))
 const execSummary = reactive({ passed: 0, failed: 0, pass_rate: 0 })
 
@@ -2071,6 +1857,7 @@ const loadProjects = async () => {
 const selectProject = async (p) => {
   currentProject.value = p
   await loadCases()
+  loadDatasets()   // CSV 徽标/绑定提示要能显示数据集名字，切项目时就把列表拉好
   loadReport.value = null
   execResults.value = []
   genProgress.value = 0
@@ -2597,7 +2384,9 @@ const executeSelected = async () => {
       : null
     const payload = { case_ids: ids }
     if (envObj?.base_url) payload.env_base_url = envObj.base_url
-    await apiTestApi.executeCases(currentProject.value.id, payload)
+    const res = await apiTestApi.executeCases(currentProject.value.id, payload)
+    // 绑定了数据集时后端会带回「按行遍历 + 联动下游」的 hint，顶出来让用户知道结果数为什么变多
+    if (res?.message && res.message !== '执行任务已启动') ElMessage.success(res.message)
   } catch (e) {
     executing.value = false
     disconnectWs()
@@ -2755,17 +2544,19 @@ const csvRowText = (row) => {
   return pairs.length ? pairs.join('   ') : '(空数据行)'
 }
 
-// 参数↔结果对照：按 row_index 分组（首次出现序 = 执行序），组内 results 保持执行顺序
+// 参数↔结果对照：按 数据集+row_index 分组（首次出现序 = 执行序），组内 results 保持执行顺序；
+// 数据驱动报告与绑定了数据集的单测报告都适用，未绑定用例的普通结果不进对照表
 const csvRowGroups = computed(() => {
   const r = selectedReport.value
-  if (!r || r.report_type !== 'data_driven' || !(r.details || []).length) return []
+  if (!r || !(r.details || []).length) return []
   const groups = []
   const byRow = new Map()
   for (const d of r.details) {
-    const key = d.row_index ?? 0
+    if (!d.row_index) continue
+    const key = `${d.dataset_id ?? ''}_${d.row_index}`
     let g = byRow.get(key)
     if (!g) {
-      g = { row_index: key, params: d._csv_row || {}, results: [] }
+      g = { row_index: d.row_index, dataset_id: d.dataset_id ?? null, params: d._csv_row || {}, results: [] }
       byRow.set(key, g)
       groups.push(g)
     }
@@ -2773,6 +2564,7 @@ const csvRowGroups = computed(() => {
   }
   return groups
 })
+const reportHasCsvRows = computed(() => (selectedReport.value?.details || []).some(d => d.row_index))
 const csvParamColumns = computed(() => selectedReport.value?.summary?.columns || [])
 const varsText = (vars) => {
   const pairs = Object.entries(vars || {}).map(([k, v]) => `${k}=${cellText(v)}`)

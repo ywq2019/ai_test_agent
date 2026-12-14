@@ -59,6 +59,7 @@ DEFAULT_MODULES = [
     "test_case_setup_prerequisite",
     "test_data_driven_chain",
     "test_exec_order",
+    "test_exec_segments",
     "test_gen_task_state",
     "test_ai_case_cancel",
     "test_pro_max_prompt",

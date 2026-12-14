@@ -56,6 +56,30 @@
         </el-col>
       </el-row>
 
+      <!-- 数据驱动数据集：绑定后单测执行自动按行遍历，不再需要单独的数据驱动弹窗 -->
+      <el-form-item>
+        <template #label>
+          数据集<HelpTip>
+            绑定 CSV 数据集后，参数里用 <code v-text="'{{var:列名}}'"></code> 引用列值。<br />
+            单测执行时绑定了数据集的用例会<b>自动逐行执行一遍</b>；勾选了依赖它的下游用例时，
+            每行按依赖序串跑、变量行内接力。<br />
+            CSV 表头可加类型后缀，如 <code>page:int</code>、<code>id:str</code>、<code>cfg:json</code>。
+          </HelpTip>
+        </template>
+        <div style="display:flex;gap:6px;width:100%;align-items:center">
+          <el-select v-model="form.dataset_id" clearable filterable placeholder="不绑定（普通单次执行）"
+            style="flex:1" :loading="dsLoading" @visible-change="onDsDropdown">
+            <el-option v-for="d in dsOptions" :key="d.id"
+              :label="`${d.name}（${d.row_count} 行）`" :value="d.id" />
+            <template #empty>
+              <div style="padding:6px 12px;font-size:12px;color:#909399">暂无数据集，点右侧「上传 CSV」</div>
+            </template>
+          </el-select>
+          <el-button size="small" :icon="Upload" :loading="dsUploading" @click="dsFileInput?.click()">上传 CSV</el-button>
+          <input ref="dsFileInput" type="file" accept=".csv" style="display:none" @change="onDsUploadPicked" />
+        </div>
+      </el-form-item>
+
       <!-- 前置用例：放最前面，因为它在执行顺序上本来就最先跑；曾在末尾导致用户找不到入口 -->
       <el-form-item>
         <template #label>
@@ -491,6 +515,7 @@ const _defaultForm = () => ({
   assertionRows: [{ type: 'status_code', expected: 200, path: '', match_type: 'equals', max_ms: 3000, op: '<=' }],
   varExtractsRows: [],
   setupRows: [],
+  dataset_id: null,
   poll: _defaultPoll(),
   timeout_ms: null,
   _prevBodyType: 'json',
@@ -647,6 +672,49 @@ const ensureSetupOptions = async () => {
 
 const onSetupDropdown = (visible) => { if (visible) ensureSetupOptions() }
 
+// ── 数据驱动数据集（绑定 CSV，单测执行自动逐行遍历）─────────────
+const dsOptions = ref([])
+const dsLoading = ref(false)
+const dsUploading = ref(false)
+const dsFileInput = ref(null)
+
+const loadDs = async () => {
+  dsLoading.value = true
+  try {
+    // 不按项目过滤：数据集允许跨项目共用，按空间拉全量候选
+    dsOptions.value = await apiTestApi.listDatasets(null, props.workspaceId) || []
+  } catch {
+    dsOptions.value = []
+  } finally {
+    dsLoading.value = false
+  }
+}
+
+const ensureDsOptions = async () => {
+  if (dsOptions.value.length) return
+  await loadDs()
+}
+
+const onDsDropdown = (visible) => { if (visible) ensureDsOptions() }
+
+const onDsUploadPicked = async (e) => {
+  const file = e.target.files?.[0]
+  e.target.value = ''            // 先清空，否则选同一个文件不会触发 change
+  if (!file) return
+  dsUploading.value = true
+  try {
+    const ds = await apiTestApi.uploadDataset(file, { projectId: props.projectId })
+    await loadDs()
+    form.dataset_id = ds.id      // 上传即选用，省一步手动下拉
+    ElMessage.success(`数据集「${ds.name}」已上传（${ds.row_count} 行）`)
+    if (ds.cast_error_total) ElMessage.warning(`${ds.cast_error_total} 个单元格按列类型转型失败，已保留原文本`)
+  } catch (err) {
+    ElMessage.error('上传失败：' + (err?.response?.data?.detail || err?.message || ''))
+  } finally {
+    dsUploading.value = false
+  }
+}
+
 // 自己不能是自己的前置，排掉后空分组不再展示
 const setupOptionGroups = computed(() => {
   const selfId = props.editingCase?.id
@@ -684,6 +752,7 @@ const handleOpen = async () => {
     const bt = c.body_type || 'json'
     // 有前置配置时先拉候选列表，回填才能按实时数据重建 label
     if ((c.setup_cases || []).length) await ensureSetupOptions()
+    if (c.dataset_id) ensureDsOptions()   // 已绑定数据集：拉候选让下拉能渲染出名字
     Object.assign(form, {
       name: c.name || '',
       module: c.module || '通用',
@@ -701,6 +770,7 @@ const handleOpen = async () => {
       assertionRows: toAssertionRows(c.assertions),
       varExtractsRows: (c.var_extracts || []).map(r => ({ name: r.name || '', path: r.path || '', scope: r.scope || 'local' })),
       setupRows: toSetupRows(c.setup_cases),
+      dataset_id: c.dataset_id || null,
       timeout_ms: c.timeout_ms || null,
       poll: c.poll_config ? {
         enabled: true,
@@ -840,9 +910,8 @@ const handleSave = async () => {
           max_wait_ms: Number(form.poll.max_wait_ms) || 30000,
         }
       : null,
-    // 默认数据集在本组件里没有编辑入口：不带上则复制出来的用例会静默丢掉它
-    // （编辑时不传也保持原值，所以只需在有值时原样回传）
-    ...(props.editingCase?.dataset_id ? { dataset_id: props.editingCase.dataset_id } : {}),
+    // 数据集绑定：清空时下发 null 解除绑定，复制场景也能原样带上
+    dataset_id: form.dataset_id || null,
   }
   try {
     let result

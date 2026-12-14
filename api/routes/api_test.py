@@ -278,6 +278,41 @@ def _order_cases_by_selection(cases: list, case_ids: list) -> list:
     return sorted(cases, key=lambda c: order.get(c.get("id"), len(order)))
 
 
+def _build_exec_segments(selected: list, datasets: dict) -> list:
+    """把单测执行拆成执行段：绑了数据集的用例原地按行展开（勾选内的下游依赖链
+    每行串跑、变量行内接力），连续未绑定的用例合并成一段保留批次共享变量旧语义。
+
+    datasets: {dataset_id: {"rows": [...], "columns": [...], ...}}；
+    返回 [(case_dicts, row_or_None, dataset_id_or_None), ...]，段序即执行序。
+    数据集被删/空行时回退单跑，不让绑定配置把执行搞挂。
+    """
+    from skills.api_executor import build_downstream_chain
+    selected_ids = {c.get("id") for c in selected}
+    consumed, segments, plain = set(), [], []
+
+    def _flush():
+        if plain:
+            segments.append((list(plain), None, None))
+            plain.clear()
+
+    for c in selected:
+        cid = c.get("id")
+        if cid in consumed:
+            continue
+        rows = (datasets.get(c.get("dataset_id")) or {}).get("rows") or []
+        if not rows:
+            plain.append(c)
+            continue
+        _flush()
+        chain = [x for x in build_downstream_chain(selected, cid)
+                 if x.get("id") in selected_ids]
+        consumed.update(x.get("id") for x in chain)
+        for row in rows:
+            segments.append((chain, row, c.get("dataset_id")))
+    _flush()
+    return segments
+
+
 def _report_dict(r: ApiTestReport) -> dict:
     return {
         "id": r.id, "project_id": r.project_id, "project_name": r.project_name,
@@ -1834,52 +1869,161 @@ async def execute_api_cases(
     if env_base_url:
         proj_dict["base_url"] = env_base_url  # 执行时覆盖，不修改数据库
 
+    # 用例 / 脚本 / 绑定数据集全部在请求内取成纯 dict：后台任务跑在请求结束后，
+    # 那时 db session 已关闭，再访问 ORM 懒加载属性会报错；hint 也要在请求内算好
+    from sqlalchemy import or_ as _or
+    q = select(ApiCase).where(ApiCase.project_id == project_id)
+    if case_ids:
+        q = q.where(ApiCase.id.in_(case_ids))
+    q = q.order_by(ApiCase.created_at)
+    cases = [_case_dict(c) for c in (await db.execute(q)).scalars().all()]
+    # 执行序 = 勾选序：结果表与报告按执行顺序排列，序号列才对得上界面
+    cases = _order_cases_by_selection(cases, case_ids)
+    sq = select(CustomScript).where(
+        _or(CustomScript.project_id == project_id, CustomScript.project_id == None)
+    )
+    custom_scripts = [_script_dict(sc) for sc in (await db.execute(sq)).scalars()]
+
+    # 绑了数据集的用例：单测执行自动按行遍历这些变量，勾选内的下游依赖链每行串跑
+    datasets = {}
+    ds_ids = {c.get("dataset_id") for c in cases if c.get("dataset_id")}
+    if ds_ids:
+        from skills.dataset_store import describe_for_run
+        for ds in (await db.execute(
+            select(ApiDataset).where(ApiDataset.id.in_(ds_ids))
+        )).scalars().all():
+            rows, cap_note = describe_for_run(ds)
+            datasets[ds.id] = {
+                "name": ds.name or "", "rows": rows,
+                "columns": ds.columns or [], "types": getattr(ds, "types", None) or {},
+                "cap_note": cap_note,
+            }
+    segments = _build_exec_segments(cases, datasets)
+    row_segments = [s for s in segments if s[1] is not None]
+    project_name = proj.name
+    username = current_user.username
+
     async def _bg():
         from skills.api_executor import api_executor
         from tools.database import async_session_maker
-        from sqlalchemy import or_ as _or
 
         ws_cid = f"api_exec_{project_id}"
 
         try:
-            async with async_session_maker() as s:
-                q = select(ApiCase).where(ApiCase.project_id == project_id)
-                if case_ids:
-                    q = q.where(ApiCase.id.in_(case_ids))
-                q = q.order_by(ApiCase.created_at)
-                cases = [_case_dict(c) for c in (await s.execute(q)).scalars().all()]
-                # 执行序 = 勾选序：结果表与报告按执行顺序排列，序号列才对得上界面
-                cases = _order_cases_by_selection(cases, case_ids)
-                sq = select(CustomScript).where(
-                    _or(CustomScript.project_id == project_id, CustomScript.project_id == None)
-                )
-                custom_scripts = [_script_dict(sc) for sc in (await s.execute(sq)).scalars()]
+            sum_meta = {}
+            if not row_segments:
+                # 没有任何绑定数据集：保持旧单批语义（批次内共享变量）
+                async def progress_cb(p):
+                    await ws_manager.broadcast({"type": "api_exec_progress", **p}, client_id=ws_cid)
 
-            async def progress_cb(p):
-                await ws_manager.broadcast({"type": "api_exec_progress", **p}, client_id=ws_cid)
+                summary = await api_executor.execute_cases(
+                    proj_dict, cases, progress_cb, custom_scripts=custom_scripts)
+                all_results = summary["results"]
+                total, passed = summary["total"], summary["passed"]
+                failed, pass_rate = summary["failed"], summary["pass_rate"]
+            else:
+                # 共享 ctx：整个执行复用一个 HTTP 客户端、前置登录只跑一次，
+                # 行与行之间局部变量互不串（第 1 行提取的 taskId 不会漏进第 2 行）
+                total_units = sum(1 for seg in segments for c in seg[0] if c.get("enabled", True))
+                done = 0
+                all_results = []
+                row_seen = {}   # (dataset_id, 链根用例 id) → 已跑到第几行
+                async with api_executor.shared_context(proj_dict) as ctx:
+                    for seg_cases, row, ds_id in segments:
+                        ri, n_rows = 0, 0
+                        if row is not None:
+                            key = (ds_id, seg_cases[0].get("id"))
+                            ri = row_seen.get(key, 0) + 1
+                            row_seen[key] = ri
+                            n_rows = len(datasets[ds_id]["rows"])
 
-            summary = await api_executor.execute_cases(proj_dict, cases, progress_cb, custom_scripts=custom_scripts)
+                        async def seg_cb(p, _ri=ri, _n=n_rows):
+                            nonlocal done
+                            # 前置 / 重试消息保留原 type，前端按类型分别渲染
+                            if p.get("type") in ("setup", "retry"):
+                                payload = dict(p)
+                                if _ri:
+                                    payload["row"] = _ri
+                            else:
+                                done += 1
+                                label = p.get("case_name") or ""
+                                if _ri:
+                                    label = f"第 {_ri}/{_n} 行 · {label}"
+                                payload = {
+                                    "type": "api_exec_progress",
+                                    "current": done, "total": total_units,
+                                    "progress": int(done / total_units * 100) if total_units else 100,
+                                    "case_name": label, "status": p.get("status"),
+                                }
+                            await ws_manager.broadcast(payload, client_id=ws_cid)
+
+                        summary = await api_executor.execute_cases(
+                            proj_dict, seg_cases,
+                            progress_cb=seg_cb,
+                            custom_scripts=custom_scripts,
+                            extra_var_store=row,   # CSV 行数据注入（未绑定段为 None）
+                            ctx=ctx,
+                        )
+                        # 行段每条结果打标行号 / 数据集，报告对照模块按此分组
+                        for result in summary["results"]:
+                            if row is not None:
+                                result["_csv_row"] = row
+                                result["row_index"] = ri
+                                result["_row_index"] = ri   # 保留旧字段，已存报告的前端不报错
+                                result["dataset_id"] = ds_id
+                                result["row_total"] = n_rows
+                            all_results.append(result)
+
+                total = len(all_results)
+                passed = sum(1 for r in all_results if r.get("status") == "passed")
+                failed = total - passed
+                pass_rate = round(passed / total * 100, 1) if total else 0
+                # 对照模块的列信息：多数据集时取并集（保持首次出现序）
+                used_ids = list(dict.fromkeys(s[2] for s in row_segments))
+                columns, types = [], {}
+                for did in used_ids:
+                    for col in datasets[did]["columns"]:
+                        if col not in columns:
+                            columns.append(col)
+                    types.update(datasets[did]["types"])
+                sum_meta = {
+                    "source": "dataset",
+                    "dataset_id": used_ids[0],
+                    "dataset_name": datasets[used_ids[0]]["name"],
+                    "columns": columns, "types": types,
+                    "rows": sum(len(datasets[d]["rows"]) for d in used_ids),
+                }
+                if len(used_ids) > 1:
+                    sum_meta["dataset_ids"] = used_ids
+                chain_seg = next((s for s in row_segments if len(s[0]) > 1), None)
+                if chain_seg:
+                    sum_meta["chain"] = [c.get("name") or "" for c in chain_seg[0]]
 
             # 持久化执行链中提取的全局变量，归属到当前项目的工作空间
             try:
                 from skills.param_resolver import flush_global_vars
-                await flush_global_vars(source_project=proj.name, workspace_id=proj.workspace_id)
+                await flush_global_vars(source_project=project_name, workspace_id=proj.workspace_id)
             except Exception as _fe:
                 logger.warning(f"[exec] flush_global_vars 失败: {_fe}")
 
+            report_summary = {"pass_rate": pass_rate, **sum_meta}
             async with async_session_maker() as s:
                 report = ApiTestReport(
-                    project_id=project_id, project_name=proj.name, report_type="unit",
-                    total=summary["total"], passed=summary["passed"], failed=summary["failed"],
-                    summary={"pass_rate": summary["pass_rate"]}, details=summary["results"],
-                    created_by=current_user.username,
+                    project_id=project_id, project_name=project_name, report_type="unit",
+                    total=total, passed=passed, failed=failed,
+                    summary=report_summary, details=all_results,
+                    created_by=username,
                 )
                 s.add(report)
                 await s.commit()
                 await s.refresh(report)
 
             await ws_manager.broadcast(
-                {"type": "api_exec_done", "report_id": report.id, **summary}, client_id=ws_cid,
+                {"type": "api_exec_done", "report_id": report.id,
+                 "total": total, "passed": passed, "failed": failed,
+                 "pass_rate": pass_rate, "results": all_results,
+                 "summary": report_summary},
+                client_id=ws_cid,
             )
 
             # 执行完成通知
@@ -1887,12 +2031,9 @@ async def execute_api_cases(
                 from tools.config import settings
                 if settings.ALERT_WEBHOOK_URL:
                     from tools.alerter import fire_alert
-                    passed = summary["passed"]
-                    total = summary["total"]
-                    pass_rate = summary["pass_rate"]
-                    icon = "✅" if summary["failed"] == 0 else "⚠️"
+                    icon = "✅" if failed == 0 else "⚠️"
                     fire_alert(
-                        f"> **项目**：{proj.name}\n\n"
+                        f"> **项目**：{project_name}\n\n"
                         f"> **结果**：通过率 {pass_rate}%（{passed}/{total}）",
                         title=f"{icon} 接口测试执行完成",
                         fingerprint=f"api_exec_{report.id}",
@@ -1911,7 +2052,24 @@ async def execute_api_cases(
                 pass
 
     background_tasks.add_task(_bg)
-    return {"message": "执行任务已启动", "project_id": project_id, "ws_client_id": f"api_exec_{project_id}"}
+    hint = "执行任务已启动"
+    if row_segments:
+        parts = []
+        seen_roots = set()
+        for seg_cases, row, ds_id in row_segments:
+            root = seg_cases[0]
+            if root.get("id") in seen_roots:
+                continue
+            seen_roots.add(root.get("id"))
+            ds = datasets[ds_id]
+            part = f"「{root.get('name')}」绑定数据集「{ds['name']}」共 {len(ds['rows'])} 行，将按行遍历"
+            if len(seg_cases) > 1:
+                part += f"（已联动下游：{' → '.join(c.get('name') or '' for c in seg_cases)}，变量行内接力）"
+            if ds.get("cap_note"):
+                part += f"（{ds['cap_note']}）"
+            parts.append(part)
+        hint += "；" + "；".join(parts)
+    return {"message": hint, "project_id": project_id, "ws_client_id": f"api_exec_{project_id}"}
 
 
 # ── 压力测试 ──────────────────────────────────────────────────────────────────

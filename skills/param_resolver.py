@@ -38,11 +38,18 @@ class LiteralStr(str):
 
 
 def _infer_json(text: str) -> Any:
-    """整体是占位符时按 JSON 字面量转型："42"→42、"true"→True、解不动就原样返回。"""
+    """整体是占位符时按 JSON 字面量转型："42"→42、"true"→True、解不动就原样返回。
+
+    只转标量：文本解析出对象/数组时保持字符串原样。接口提取的 content 一类
+    变量值常是「长得像 JSON 的文本」，转成对象发出去服务端按字符串校验必报
+    Invalid Parameter；要显式传对象/数组请用 :json 类型列（值本身就是 dict/list，
+    不走这里）。
+    """
     try:
-        return json.loads(text)
+        val = json.loads(text)
     except Exception:
         return text
+    return text if isinstance(val, (dict, list)) else val
 
 
 def _text_of(value: Any) -> str:
@@ -388,13 +395,10 @@ def resolve_str(val: str, var_store: Optional[Dict] = None, custom_scripts: Opti
     for token, value in deferred.items():
         result = result.replace(token, value)
 
-    # 整体是占位符时做类型推断
+    # 整体是占位符时做类型推断（标量转型保留旧行为，对象/数组文本保持字符串）
     if original.strip().startswith('{{') and original.strip().endswith('}}') \
             and '{{' not in result:
-        try:
-            return json.loads(result)
-        except Exception:
-            pass
+        return _infer_json(result)
 
     return result
 
