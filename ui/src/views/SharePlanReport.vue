@@ -76,7 +76,13 @@
                 <template v-for="(g, gi) in rowGroups" :key="gi">
                   <tr>
                     <td class="col-row txt-center"><span class="cmp-row-badge">#{{ g.row_index }}</span></td>
-                    <td v-for="col in paramColumns" :key="col" class="txt-sub"><div class="clamp-3 cmp-param">{{ cmpCellText(g.params[col]) }}</div></td>
+                    <td v-for="col in paramColumns" :key="col" class="txt-sub">
+                      <div class="clamp-3 cmp-param">
+                        <a v-if="cmpCellLink(g.params[col])" class="cmp-link" :href="cmpCellLink(g.params[col])"
+                           target="_blank" rel="noopener noreferrer">{{ cmpCellText(g.params[col]) }}</a>
+                        <template v-else>{{ cmpCellText(g.params[col]) }}</template>
+                      </div>
+                    </td>
                     <td>
                       <span v-for="(r, i) in g.results" :key="i" class="pill" :class="'pill-' + (r.status || 'other')"
                             style="margin:0 4px 2px 0">{{ i + 1 }}.{{ r.case_name }}</span>
@@ -350,6 +356,11 @@ const cmpCellText = (v) => {
   if (v === null || v === undefined || v === '') return '—'
   if (typeof v === 'object') return JSON.stringify(v)
   return String(v)
+}
+// 单元格整值是 http(s) 链接时给超链（新标签打开）；只认协议头，防 javascript: 之类注入
+const cmpCellLink = (v) => {
+  const s = cmpCellText(v).trim()
+  return /^https?:\/\/\S+$/i.test(s) ? s : ''
 }
 const cmpVarsText = (vars) =>
   Object.entries(vars || {}).map(([k, v]) => `${k}=${cmpCellText(v)}`).join('、') || '—'
@@ -744,6 +755,8 @@ tr:nth-child(even) td { background: #fafcff; }
 }
 .cmp-inner { min-width: 720px; }
 .cmp-param { max-width: 260px; }
+.cmp-link { color: #409eff; text-decoration: underline; word-break: break-all; }
+.cmp-link:hover { color: #66b1ff; }
 .clamp-3 {
   display: -webkit-box;
   -webkit-box-orient: vertical;
