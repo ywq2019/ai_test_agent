@@ -26,7 +26,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api.routes import test_plans as tp
-from api.report_render import assertion_text, build_plan_report_html, group_csv_rows
+from api.report_render import (assertion_text, build_plan_report_html, group_csv_rows,
+                               _cell_text, _csv_compare_html)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PID = 91
@@ -526,6 +527,36 @@ def test_html_csv_comparison_hidden_without_rows():
                  "failed": 0, "pass_rate": 100 if details else 0, "details": details}
         html = build_plan_report_html(rdict)
         assert "参数 ↔ 结果对照" not in html and "行内执行顺序" not in html
+
+
+def test_html_csv_comparison_group_tbody_avoids_page_split():
+    """每组独立 tbody + page-break-inside:avoid，PDF 分页不拆汇总行与明细；
+    斑马纹用子代选择器，避免污染内嵌子表底色。"""
+    details = [_detail(row_index=i + 1, row_total=2, _csv_row={"q": i}) for i in range(2)]
+    rdict = {"plan_name": "P", "total": 2, "passed": 2, "failed": 0, "pass_rate": 100,
+             "details": details}
+    html = build_plan_report_html(rdict)
+    assert html.count("<tbody style='page-break-inside:avoid'>") == 2
+    assert "tr:nth-child(even) > td" in html
+    assert "tr:nth-child(even) td{" not in html
+
+
+def test_cell_text_bool_matches_frontend_and_renders():
+    """CSV :bool 列与提取变量里的布尔：与前端 String(bool) 同口径 true/false；0/空值不受影响。"""
+    assert _cell_text(True) == "true" and _cell_text(False) == "false"
+    assert _cell_text(0) == "0" and _cell_text(None) == "—" and _cell_text("") == "—"
+    d = _detail(row_index=1, row_total=1, _csv_row={"flag": False}, extracted_vars={"ok": True})
+    rdict = {"plan_name": "P", "total": 1, "passed": 1, "failed": 0, "pass_rate": 100,
+             "details": [d]}
+    html = build_plan_report_html(rdict)
+    assert ">false</td>" in html and " = true</span>" in html
+
+
+def test_csv_compare_pill_fallback_status_escaped():
+    """状态枚举外的脏值走 pill 兜底分支时也必须转义（防御加固）。"""
+    groups, cols = group_csv_rows([_detail(row_index=1, row_total=1, status="<b>x</b>")])
+    html = _csv_compare_html(groups, cols)
+    assert "&lt;b&gt;x&lt;/b&gt;" in html and "<b>x</b>" not in html
 
 
 # ── 前端源码接线 ──────────────────────────────────────────────────────────────

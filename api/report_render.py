@@ -111,6 +111,8 @@ def _cell_text(v) -> str:
     """CSV 单元格 / 变量值 → 可读文本（与前端 cmpCellText 同口径）。"""
     if v is None or v == "":
         return "—"
+    if isinstance(v, bool):
+        return "true" if v else "false"   # 与前端 String(bool) 同口径（CSV :bool 列）
     if isinstance(v, (dict, list)):
         import json
         return json.dumps(v, ensure_ascii=False)
@@ -176,7 +178,7 @@ def _csv_compare_html(groups: list, cols: list) -> str:
                 f"<td style='font-weight:500'>{_esc(r.get('case_name') or '-')}</td>"
                 f"<td style='text-align:center'>{r.get('status_code') if r.get('status_code') is not None else '—'}</td>"
                 f"<td style='text-align:right;color:#666'>{r.get('duration_ms') or 0} ms</td>"
-                f"<td>{_pill_html(st, _PILL_LBL.get(st, st or '—'))}</td>"
+                f"<td>{_pill_html(st, _PILL_LBL.get(st, _esc(st) or '—'))}</td>"
                 f"<td style='font-size:11px;line-height:1.8'>{'<br>'.join(asr_lines) or '—'}</td>"
                 f"<td style='font-size:11px;color:#555;word-break:break-all'>{ev_text}</td>"
                 f"<td style='font-size:11px;color:#888;word-break:break-all'>{_esc(str(r.get('error') or '—')[:300])}</td>"
@@ -192,7 +194,10 @@ def _csv_compare_html(groups: list, cols: list) -> str:
                          f"border-radius:6px;font-size:11px'>"
                          f"<div style='font-weight:700;color:#334;margin-bottom:4px'>本行变量（行内接力后的最终值）</div>"
                          f"{items}</div>")
+        # 每组独立 tbody + avoid：PDF 分页不把汇总行与明细子表拦腰拆开
+        # （单组超一页时 Chromium 仍会强拆，属静态产物固有限制）
         body += (
+            f"<tbody style='page-break-inside:avoid'>"
             f"<tr>"
             f"<td style='text-align:center'><span style='display:inline-block;padding:1px 8px;border-radius:10px;"
             f"background:#e6f4ff;color:#0958d9;font-weight:700;font-size:11px'>#{g['row_index']}</span></td>"
@@ -205,6 +210,7 @@ def _csv_compare_html(groups: list, cols: list) -> str:
             f"<th style='width:72px'>耗时</th><th style='width:72px'>结果</th><th>断言</th>"
             f"<th>提取变量</th><th>错误</th></tr></thead><tbody>{inner_rows}</tbody></table>"
             f"{vars_html}</td></tr>"
+            f"</tbody>"
         )
     return f"""
 <div class="section">
@@ -212,7 +218,7 @@ def _csv_compare_html(groups: list, cols: list) -> str:
   <div style="margin-bottom:10px;font-size:12px;color:#666">行内执行顺序：{chain_html}</div>
   <table>
     <thead><tr>{head}</tr></thead>
-    <tbody>{body}</tbody>
+    {body}
   </table>
 </div>"""
 
@@ -316,7 +322,7 @@ body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;c
 table{{width:100%;border-collapse:collapse}}
 th,td{{padding:8px 10px;border:1px solid #e8e8e8;text-align:left;font-size:12px;vertical-align:top}}
 th{{background:#f5f7fa;font-weight:600;color:#555}}
-tr:nth-child(even) td{{background:#fafbff}}
+tr:nth-child(even) > td{{background:#fafbff}}
 .method{{display:inline-block;padding:1px 7px;border-radius:3px;font-size:11px;font-weight:700;background:#e6f4ff;color:#0958d9}}
 .footer{{text-align:center;color:#bbb;font-size:11px;padding:20px 48px;border-top:1px solid #eee;margin-top:16px}}
 @media print{{body{{-webkit-print-color-adjust:exact;print-color-adjust:exact}}}}
