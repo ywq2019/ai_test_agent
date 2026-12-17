@@ -13,8 +13,8 @@
 设计取舍：
   - 源 id 只作映射键（source_id / dataset_ref / att:<id>），导入时全部重映射成
     目标库新 id，绝不假设两边 id 空间一致。
-  - 同模块同名的已存在用例直接复用不重建（幂等：重复导入不产生重复用例），
-    其配置以目标端为准——用户可能已在目标端改过，不能拿旧包覆盖。
+  - 同模块同名的已存在用例按出现序配对复用不重建（幂等：重复导入不产生重复用例；
+    同名多条时逐条配对，不会吞掉第二条），其配置以目标端为准——用户可能已在目标端改过，不能拿旧包覆盖。
   - 跨项目前置引用无法带走（目标环境未必有那个项目），只警告不阻断。
   - 不导出项目级鉴权配置（auth_config 常含密钥），Base URL 由目标项目自己定。
 """
@@ -113,7 +113,7 @@ def remap_att_refs(obj: Any, id_map: Dict[int, int]) -> Any:
 
 
 def _case_payload(c, setup_refs: List[Dict]) -> Dict[str, Any]:
-    """ORM → 转移包用例条目。setup 用「模块+用例名」表达，导入时按名重解析。"""
+    """ORM → 转移包用例条目。setup 用「模块+用例名+source_id」表达，导入时优先按 source_id 精确重映射。"""
     return {
         "source_id": c.id,
         "name": c.name, "module": c.module, "method": c.method, "path": c.path,
@@ -178,7 +178,8 @@ async def build_module_bundle(db, proj, module: str) -> Dict[str, Any]:
                 continue
             dep = all_by_id.get(sc["case_id"])
             if dep:
-                refs.append({"module": dep.module, "name": dep.name})
+                # source_id 供导入端精确重映射：同名用例多条时按名字解析会接错
+                refs.append({"module": dep.module, "name": dep.name, "source_id": dep.id})
         return refs
 
     cases = [_case_payload(c, _setup_refs(c)) for c in rows]
@@ -426,11 +427,15 @@ async def import_module_bundle(db, proj, data: Dict[str, Any], username: str = "
             att_map[a["source_id"]] = att.id
             attachments_added += 1
 
-        # ── 用例：同模块同名复用（幂等），否则全字段新建并重映射引用 ──
+        # ── 用例：同模块同名按出现序配对复用（幂等），否则全字段新建并重映射引用 ──
+        # 同名用例可能有多条（如「获取结果-生成」两份配置），单 id 映射会把第二条吞掉
         existing = (await db.execute(
             select(ApiCase.id, ApiCase.name, ApiCase.module).where(ApiCase.project_id == proj.id)
+            .order_by(ApiCase.id)
         )).all()
-        reuse_map = {(r.module, r.name): r.id for r in existing}
+        reuse_queues: Dict[Any, List[int]] = {}
+        for r in existing:
+            reuse_queues.setdefault((r.module, r.name), []).append(r.id)
         candidates = [{"id": r.id, "name": r.name, "module": r.module} for r in existing]
 
         id_map: Dict[int, int] = {}
@@ -438,8 +443,9 @@ async def import_module_bundle(db, proj, data: Dict[str, Any], username: str = "
         skipped = 0
         for p in payloads:
             key = (p.get("module") or "导入", p.get("name") or "未命名")
-            if key in reuse_map:
-                id_map[p["source_id"]] = reuse_map[key]
+            queue = reuse_queues.get(key)
+            if queue:
+                id_map[p["source_id"]] = queue.pop(0)
                 skipped += 1
                 continue
             ds_ref = p.get("dataset_ref")
@@ -464,22 +470,36 @@ async def import_module_bundle(db, proj, data: Dict[str, Any], username: str = "
             db.add(case)
             await db.flush()
             id_map[p["source_id"]] = case.id
-            reuse_map[key] = case.id
             candidates.append({"id": case.id, "name": case.name, "module": case.module})
             created.append((case, p))
 
-        # ── 前置引用重解析：候选=目标项目全部用例（含本次新建），排除自身 ──
+        # ── 前置引用重解析：包内引用走 source_id 精确映射（同名多条不接错），
+        #    旧包无 source_id 的回退「模块+用例名」解析；候选排除自身 ──
         for case, p in created:
             refs = p.get("setup") or []
             if not refs:
                 continue
-            ids, missing = resolve_setup_refs(
-                refs, [x for x in candidates if x["id"] != case.id], own_module=case.module,
-            )
+            ids: List[int] = []
+            legacy = []
+            for r in refs:
+                sid = r.get("source_id")
+                tid = id_map.get(sid) if sid is not None else None
+                if tid is None:
+                    legacy.append(r)
+                elif tid != case.id and tid not in ids:
+                    ids.append(tid)
+            if legacy:
+                more, missing = resolve_setup_refs(
+                    legacy, [x for x in candidates if x["id"] != case.id], own_module=case.module,
+                )
+                for tid in more:
+                    if tid not in ids:
+                        ids.append(tid)
+                for m in missing:
+                    warnings.append(f"用例「{case.name}」的前置用例「{m}」在目标项目未找到，请在编辑页手动配置")
             if ids:
-                case.setup_cases = ids
-            for m in missing:
-                warnings.append(f"用例「{case.name}」的前置用例「{m}」在目标项目未找到，请在编辑页手动配置")
+                # 平台统一格式：字典带 case_id/project_id（整数条目会被清洗丢弃、执行器报错）
+                case.setup_cases = [{"case_id": tid, "project_id": proj.id} for tid in ids]
 
         await db.commit()
     except Exception:

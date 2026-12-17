@@ -4,7 +4,7 @@
 钉死的行为：
   - 引用收集只认执行器真会当占位符/文件引用的形态（内置函数、裸数字、gen: 不算）
   - 导出带全字段与前置依赖闭包；导入把 dataset/att/setup 全部重映射成目标库新 id
-  - 同模块同名用例复用不重建（幂等）；目标端已有脚本/全局变量不被覆盖
+  - 同模块同名用例按出现序配对复用不重建（幂等，同名多条不吞第二条）；目标端已有脚本/全局变量不被覆盖
 纯函数直接测；导出/导入链路用内存 sqlite + 临时 UPLOAD_DIR，不碰真实库。
 """
 import asyncio
@@ -199,8 +199,8 @@ def test_roundtrip_full_config():
                     assert m.headers == {"X-A": "1"} and m.params == {"q": "2"}
                     assert m.poll_config["expect"] == "done"
                     assert m.description == "说明" and m.body_type == "multipart"
-                    # 前置重映射到目标项目新 id
-                    assert m.setup_cases == [by_name["登录"].id]
+                    # 前置重映射到目标项目新 id（平台字典格式，带 project_id）
+                    assert m.setup_cases == [{"case_id": by_name["登录"].id, "project_id": dst.id}]
                     # 数据集重映射且行数据完整
                     assert m.dataset_id and m.dataset_id != ds.id
                     nds = (await db.execute(select(ApiDataset).where(ApiDataset.id == m.dataset_id))).scalar_one()
@@ -369,6 +369,91 @@ def test_import_reuses_same_dataset():
                     assert m.dataset_id in (ds.id, same.id)
         finally:
             shutil.rmtree(td, ignore_errors=True)
+            await engine.dispose()
+
+    _run(scenario())
+
+
+def test_roundtrip_duplicate_names_and_setup_target():
+    """同名用例多条不被吞：导入逐条落地；setup 靠 source_id 接到同名中的指定那条。"""
+    async def scenario():
+        from sqlalchemy import select
+        from tools.database import ApiProject, ApiCase
+
+        engine, maker = await _mk_maker()
+        try:
+            with _upload_sandbox():
+                async with maker() as db:
+                    src = ApiProject(name="源", base_url="http://s", workspace_id=1)
+                    dst = ApiProject(name="目标", base_url="http://d", workspace_id=1)
+                    db.add_all([src, dst])
+                    await db.flush()
+                    a = ApiCase(project_id=src.id, name="获取结果", module="M",
+                                method="POST", path="/a")
+                    b = ApiCase(project_id=src.id, name="获取结果", module="M",
+                                method="POST", path="/b")
+                    db.add_all([a, b])
+                    await db.flush()
+                    c = ApiCase(project_id=src.id, name="消费", module="M",
+                                method="GET", path="/c",
+                                setup_cases=[{"project_id": src.id, "case_id": b.id,
+                                              "label": "获取结果"}])
+                    db.add(c)
+                    await db.commit()
+
+                    bundle = await build_module_bundle(db, src, "M")
+                    assert len(bundle["cases"]) == 3   # 导出不少同名第二条
+                    res = await import_module_bundle(db, dst, bundle, username="t")
+                    assert res["imported"] == 3 and res["skipped"] == 0
+                    rows = (await db.execute(select(ApiCase).where(
+                        ApiCase.project_id == dst.id))).scalars().all()
+                    by_path = {r.path: r for r in rows}
+                    assert set(by_path) == {"/a", "/b", "/c"}
+                    # setup 接到同名中的第二条（/b），不是按名字取首条
+                    assert by_path["/c"].setup_cases == [
+                        {"case_id": by_path["/b"].id, "project_id": dst.id}]
+                    # 幂等：重导按出现序配对，不新增
+                    res2 = await import_module_bundle(db, dst, bundle, username="t")
+                    assert res2["imported"] == 0 and res2["skipped"] == 3
+        finally:
+            await engine.dispose()
+
+    _run(scenario())
+
+
+def test_import_same_name_pairs_with_existing_target():
+    """目标端已有一条同名（用户改过路径）：包内第一条配对复用它，第二条新建，不覆盖不吞。"""
+    async def scenario():
+        from sqlalchemy import select
+        from tools.database import ApiProject, ApiCase
+
+        engine, maker = await _mk_maker()
+        try:
+            with _upload_sandbox():
+                async with maker() as db:
+                    src = ApiProject(name="源", base_url="http://s", workspace_id=1)
+                    dst = ApiProject(name="目标", base_url="http://d", workspace_id=1)
+                    db.add_all([src, dst])
+                    await db.flush()
+                    db.add_all([
+                        ApiCase(project_id=src.id, name="获取结果", module="M",
+                                method="POST", path="/a"),
+                        ApiCase(project_id=src.id, name="获取结果", module="M",
+                                method="POST", path="/b"),
+                    ])
+                    exist = ApiCase(project_id=dst.id, name="获取结果", module="M",
+                                    method="POST", path="/user-changed")
+                    db.add(exist)
+                    await db.commit()
+                    bundle = await build_module_bundle(db, src, "M")
+                    res = await import_module_bundle(db, dst, bundle, username="t")
+                    assert res["imported"] == 1 and res["skipped"] == 1
+                    await db.refresh(exist)
+                    assert exist.path == "/user-changed"   # 复用不覆盖
+                    paths = {r.path for r in (await db.execute(select(ApiCase).where(
+                        ApiCase.project_id == dst.id))).scalars().all()}
+                    assert paths == {"/user-changed", "/b"}
+        finally:
             await engine.dispose()
 
     _run(scenario())
