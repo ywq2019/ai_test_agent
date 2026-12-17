@@ -405,3 +405,67 @@ def test_raw_args_two_vars_with_separator():
     out = resolve_str("{{bundle({{var:c}}@@SPLIT@@{{var:g}})}}",
                       var_store={"c": case, "g": gen}, custom_scripts=scripts)
     assert json.loads(out) == {"case": case, "generated": gen}
+
+
+# ── to_array：函数结果显式转真数组（仅整值占位符）─────────────────────────
+# 背景：_infer_json 只转标量，函数返回的 JSON 数组文本默认保持字符串；
+# body 里需要数组的字段（如 images）必须显式 to_array 才能拿到真 list。
+
+def test_to_array_whole_value_returns_real_list():
+    from skills.param_resolver import resolve_str
+    scripts = [{"name": "mk", "code": "def mk(*args): return '[\"a\", \"b\"]'"}]
+    out = resolve_str("{{to_array({{mk()}})}}", custom_scripts=scripts)
+    assert isinstance(out, list)
+    assert out == ["a", "b"]
+
+
+def test_to_array_urls_from_dict_var():
+    # 模拟 images 链路：dict 变量 → 脚本取 URL 列表（cover 在前）→ to_array 转真数组
+    import json
+    from skills.param_resolver import resolve_str
+    code = (
+        "RAW_ARGS = True\n"
+        "def urls(*args):\n"
+        "    data = json.loads(args[0])\n"
+        "    out = [data['cover']['url']] + [im['url'] for im in data.get('images', [])]\n"
+        "    return json.dumps(out)\n"
+    )
+    scripts = [{"name": "urls", "code": code}]
+    obj = {"cover": {"url": "https://cdn/x/c.webp"},
+           "images": [{"url": "https://cdn/x/1.webp"}, {"url": "https://cdn/x/2.webp"}]}
+    out = resolve_str("{{to_array({{urls({{var:pre}})}})}}",
+                      var_store={"pre": obj}, custom_scripts=scripts)
+    assert out == ["https://cdn/x/c.webp", "https://cdn/x/1.webp", "https://cdn/x/2.webp"]
+
+
+def test_to_array_invalid_json_falls_back_empty():
+    from skills.param_resolver import resolve_str
+    scripts = [{"name": "bad", "code": "def bad(*args): return 'not json'"}]
+    assert resolve_str("{{to_array({{bad()}})}}", custom_scripts=scripts) == []
+
+
+def test_to_array_non_array_json_falls_back_empty():
+    from skills.param_resolver import resolve_str
+    scripts = [{"name": "num", "code": "def num(*args): return '42'"}]
+    assert resolve_str("{{to_array({{num()}})}}", custom_scripts=scripts) == []
+
+
+def test_to_array_mixed_text_stays_text():
+    from skills.param_resolver import resolve_str
+    scripts = [{"name": "mk", "code": "def mk(*args): return '[1, 2]'"}]
+    out = resolve_str("前缀{{to_array({{mk()}})}}", custom_scripts=scripts)
+    assert out == "前缀[1, 2]"          # 非整值不转型，内联文本
+
+
+def test_to_array_via_resolve_obj_body_images():
+    from skills.param_resolver import resolve_obj
+    scripts = [{"name": "mk", "code": "def mk(*args): return '[\"https://a/1.webp\"]'"}]
+    body = {"images": "{{to_array({{mk()}})}}", "userPrompt": "x"}
+    out = resolve_obj(body, None, scripts)
+    assert out["images"] == ["https://a/1.webp"]   # body 里落的是真数组
+    assert out["userPrompt"] == "x"
+
+
+def test_to_array_in_builtin_catalog():
+    from skills.param_resolver import BUILTIN_FUNCTIONS
+    assert any("to_array" in f["value"] for f in BUILTIN_FUNCTIONS)

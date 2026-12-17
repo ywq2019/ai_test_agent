@@ -217,6 +217,12 @@ def _apply_fn(fn_name: str, raw_args: str) -> str:
                 val = raw
             return json.dumps(val, ensure_ascii=False)
 
+        elif fn_name == 'to_array':
+            # 恒等透传内层结果，真正的数组转换在 resolve_str 的整值分支做：
+            # _infer_json 只转标量（保护 content 一类长得像 JSON 的字符串变量），
+            # body 里需要真数组的字段（如 images）必须显式声明 to_array。
+            return raw_args.strip()
+
         elif fn_name in ('file_bytes', 'file_of_size'):
             # 只产出一个 gen:<size> 引用，字节在真正发请求那一刻才生成，
             # 否则用例里存一份 100MB 的假文件纯属浪费内存
@@ -418,6 +424,17 @@ def resolve_str(val: str, var_store: Optional[Dict] = None, custom_scripts: Opti
     # 整体是占位符时做类型推断（标量转型保留旧行为，对象/数组文本保持字符串）
     if original.strip().startswith('{{') and original.strip().endswith('}}') \
             and '{{' not in result:
+        # to_array 整值占位符：显式把函数结果（JSON 数组文本）转成真数组。
+        # 解析失败/非数组回落空数组：宁可服务端收不到图，也不能把字符串塞进数组字段。
+        if re.fullmatch(r'\{\{to_array\(.*\)\}\}', original.strip(), re.S):
+            try:
+                arr = json.loads(result)
+            except Exception:
+                arr = None
+            if not isinstance(arr, list):
+                logger.warning(f"param_resolver: to_array 结果不是 JSON 数组，回落 []: {str(result)[:80]}")
+                return []
+            return arr
         return _infer_json(result)
 
     return result
@@ -452,6 +469,7 @@ BUILTIN_FUNCTIONS = [
     {"value": "{{upper(str)}}",         "desc": "转大写",                      "category": "字符串"},
     {"value": "{{lower(str)}}",         "desc": "转小写",                      "category": "字符串"},
     {"value": "{{to_json({{var:x}})}}", "desc": "把对象/数组变量转成 JSON 字符串（字符串入参用）", "category": "字符串"},
+    {"value": "{{to_array({{fn({{var:x}})}})}}", "desc": "把函数返回的 JSON 数组文本转成真数组（仅整值占位符，内层结果不能含花括号）", "category": "字符串"},
     {"value": "{{file_bytes(1024)}}",  "desc": "生成指定字节数的文件引用（文件参数用）", "category": "文件"},
     {"value": "{{file_of_size('2m')}}", "desc": "按 512k / 2m / 1g 写法生成文件引用",  "category": "文件"},
     {"value": "{{file_of_size('2m','big.pdf')}}", "desc": "同上并指定文件名（服务端校扩展名时用）", "category": "文件"},
