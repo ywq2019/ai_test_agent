@@ -289,3 +289,61 @@ def test_custom_fn_error():
     scripts = [{"name": "bad", "code": "raise ValueError('oops')"}]
     result = _exec_custom_fn("bad", "", scripts)
     assert result is None   # 出错时返回 None，不抛出
+
+
+# ── 提取整个对象作下游入参（set_global_var 序列化 + to_json 函数）─────────────
+# 背景：接口提取 $.result 得到完整 dict，局部变量池本就原样保留；但
+# scope=global 时 str(dict) 落出 Python repr（单引号）坑下游 gvar 替换，
+# 且下游接口要「JSON 字符串」入参时没有现成函数可用。
+
+def test_set_global_var_dict_stores_valid_json():
+    import json
+    from skills.param_resolver import set_global_var, get_global_var, evict_global_var
+    obj = {"comments": [{"id": 1, "ok": True, "note": None}], "total": 2}
+    try:
+        set_global_var("__probe_obj", obj)
+        text = get_global_var("__probe_obj")
+        assert isinstance(text, str)
+        assert "'" not in text            # 不能是 Python repr 的单引号
+        assert json.loads(text) == obj    # 下游按 JSON 能完整还原
+    finally:
+        evict_global_var("__probe_obj")
+
+
+def test_set_global_var_scalars_use_json_literals():
+    from skills.param_resolver import set_global_var, get_global_var, evict_global_var
+    try:
+        for name, val, expect in (("__p_b", True, "true"), ("__p_n", None, ""), ("__p_i", 42, "42")):
+            set_global_var(name, val)
+            assert get_global_var(name) == expect
+    finally:
+        for name in ("__p_b", "__p_n", "__p_i"):
+            evict_global_var(name)
+
+
+def test_to_json_whole_var_object_returns_json_string():
+    import json
+    from skills.param_resolver import resolve_str
+    obj = {"comments": ["好评", "差评"], "stats": {"total": 2}}
+    result = resolve_str("{{to_json({{var:pre_result}})}}", var_store={"pre_result": obj})
+    assert isinstance(result, str)        # 字符串入参，不是对象
+    assert json.loads(result) == obj
+
+
+def test_to_json_mixed_text_inlines_json():
+    from skills.param_resolver import resolve_str
+    result = resolve_str("参考数据：{{to_json({{var:o}})}} 请分析",
+                         var_store={"o": {"a": 1, "b": 2}})
+    assert result == '参考数据：{"a": 1, "b": 2} 请分析'
+
+
+def test_to_json_plain_text_gets_quoted():
+    import json
+    from skills.param_resolver import _apply_fn
+    out = _apply_fn("to_json", 'hello "world"')
+    assert json.loads(out) == 'hello "world"'
+
+
+def test_to_json_in_builtin_catalog():
+    from skills.param_resolver import BUILTIN_FUNCTIONS
+    assert any("to_json" in f["value"] for f in BUILTIN_FUNCTIONS)

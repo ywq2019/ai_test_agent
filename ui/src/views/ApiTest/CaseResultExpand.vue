@@ -91,7 +91,7 @@
       <div style="font-size:11px;color:#52c41a;font-weight:600;margin-bottom:3px">变量已提取</div>
       <div v-for="(val, name) in row.extracted_vars" :key="name"
         style="font-family:monospace;font-size:11px;color:#389e0d">
-        {{ varRef(name) }} = {{ String(val) }}
+        {{ varRef(name) }} = {{ formatVarValue(val) }}
       </div>
     </div>
     <div v-if="row.response_preview" style="margin-top:8px">
@@ -112,7 +112,7 @@
 import { ElMessage } from 'element-plus'
 import {
   matchTypeLabel, varRef, setupStatusText,
-  isJsonResponse, formatResponsePreview,
+  isJsonResponse, formatResponsePreview, formatVarValue,
 } from './resultFormat'
 
 // 单条接口执行/报告结果对象：字段由执行器返回并原样入库，

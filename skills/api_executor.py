@@ -717,9 +717,10 @@ class ApiExecutor:
                     # 写入局部变量池
                     if var_store is not None:
                         var_store[var_name] = val
-                    # scope=global 时额外写入全局变量缓存（执行完批次后持久化）
+                    # scope=global 时额外写入全局变量缓存（执行完批次后持久化）；
+                    # 传原始值由 set_global_var 统一转 JSON 文本，str(dict) 会落出单引号 repr
                     if scope == "global":
-                        set_global_var(var_name, str(val), source_project=project_name)
+                        set_global_var(var_name, val, source_project=project_name)
                 except Exception as ve_err:
                     logger.debug(f"var_extract '{var_name}' @ '{var_path}': {ve_err}")
             # ─────────────────────────────────────────────────────────────────

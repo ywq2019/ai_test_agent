@@ -78,11 +78,15 @@ def get_global_var(name: str) -> Optional[str]:
     return _gvar_cache.get(name)
 
 
-def set_global_var(name: str, value: str, source_project: str = "") -> None:
-    """同步写入全局变量缓存（执行器用）；异步持久化由执行器调用 flush_global_vars。"""
-    _gvar_cache[name] = str(value)
+def set_global_var(name: str, value: Any, source_project: str = "") -> None:
+    """同步写入全局变量缓存（执行器用）；异步持久化由执行器调用 flush_global_vars。
+
+    提取到的对象/数组走 _text_of 转 JSON 文本：直接 str(dict) 会落出 Python repr
+    （单引号/True/None），下游 {{gvar:x}} 替换出去就不是合法 JSON 了。"""
+    text = _text_of(value)
+    _gvar_cache[name] = text
     _gvar_dirty.add(name)
-    logger.info(f"[gvar] 写入全局变量: {name} = {str(value)[:80]}  来源: {source_project}")
+    logger.info(f"[gvar] 写入全局变量: {name} = {text[:80]}  来源: {source_project}")
 
 
 def evict_global_var(name: str) -> None:
@@ -201,6 +205,17 @@ def _apply_fn(fn_name: str, raw_args: str) -> str:
 
         elif fn_name == 'lower':
             return (args[0] if args else '').lower()
+
+        elif fn_name == 'to_json':
+            # 把对象/数组变量转成 JSON 字符串入参：{{to_json({{var:pre_result}})}}。
+            # 变量已展开成 JSON 文本则原样紧凑序列化；普通文本按字符串加引号转义。
+            # 用 raw_args 而非 args：JSON 文本里的逗号不能被当成参数分隔符拆掉。
+            raw = raw_args.strip()
+            try:
+                val = json.loads(raw)
+            except Exception:
+                val = raw
+            return json.dumps(val, ensure_ascii=False)
 
         elif fn_name in ('file_bytes', 'file_of_size'):
             # 只产出一个 gen:<size> 引用，字节在真正发请求那一刻才生成，
@@ -431,6 +446,7 @@ BUILTIN_FUNCTIONS = [
     {"value": "{{sha256(str)}}",        "desc": "SHA-256 哈希",                "category": "加密"},
     {"value": "{{upper(str)}}",         "desc": "转大写",                      "category": "字符串"},
     {"value": "{{lower(str)}}",         "desc": "转小写",                      "category": "字符串"},
+    {"value": "{{to_json({{var:x}})}}", "desc": "把对象/数组变量转成 JSON 字符串（字符串入参用）", "category": "字符串"},
     {"value": "{{file_bytes(1024)}}",  "desc": "生成指定字节数的文件引用（文件参数用）", "category": "文件"},
     {"value": "{{file_of_size('2m')}}", "desc": "按 512k / 2m / 1g 写法生成文件引用",  "category": "文件"},
     {"value": "{{file_of_size('2m','big.pdf')}}", "desc": "同上并指定文件名（服务端校扩展名时用）", "category": "文件"},

@@ -11,6 +11,13 @@ export const matchTypeLabel = (mt) => {
 // 变量占位符的可读形式
 export const varRef = (name) => `{{var:${name}}}`
 
+// 提取变量值展示：对象/数组走 JSON 文本，避免 String(obj) 变成 [object Object]
+export const formatVarValue = (v) => {
+  if (v === null || v === undefined) return ''
+  if (typeof v === 'object') return JSON.stringify(v)
+  return String(v)
+}
+
 // 断言结果 → 一行可读文案（分享页表格用，与 CaseResultExpand 展开明细同口径）。
 // 入库的真实字段是 type/path/match_type/expected/actual（response_time 用 max_ms/actual_ms，
 // header 用 name，response_size 用 op）；旧渲染取 field/comparator 永远为空。
