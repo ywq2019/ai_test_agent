@@ -181,6 +181,10 @@ export const apiTestApi = {
   // 生成任务状态：切菜单会把本页卸载、WS 一起关掉，回来靠它把进度与结果接回来
   genStatus: (projectId) => api.get(`/api-test/projects/${projectId}/gen-status`),
   importCases: (projectId, formData) => api.post(`/api-test/projects/${projectId}/cases/import`, formData, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 60000 }),
+  // 按模块完整导出转移包（用例+前置+脚本+数据集+附件）；走现有 importCases 即可完整导入
+  exportModule: (projectId, module) => api.get(`/api-test/projects/${projectId}/modules/export`, {
+    params: { module }, responseType: 'blob', timeout: 120000, skipGlobalError: true,
+  }),
   dataDrivenExecute: (projectId, caseId, formData) => api.post(`/api-test/projects/${projectId}/cases/${caseId}/data-driven`, formData, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 600000 }),
   // 代码分析
   generateFromCode: (projectId, data) => api.post(`/api-test/projects/${projectId}/cases/generate-from-code`, data, { timeout: 300000 }),

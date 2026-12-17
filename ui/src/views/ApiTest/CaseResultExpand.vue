@@ -14,7 +14,10 @@
         <el-button size="small" text style="margin-left:auto;height:18px;font-size:11px;color:#999;padding:0"
           @click="copyResponseText(requestBodyText)">复制</el-button>
       </div>
-      <pre v-if="reqOpen" class="response-preview-code request-body-code" v-html="formatResponsePreview(requestBodyText)"></pre>
+      <template v-if="reqOpen">
+        <json-tree-view v-if="isFullJson(requestBodyText)" :text="requestBodyText" :max-height="300" />
+        <pre v-else class="response-preview-code request-body-code" v-html="formatResponsePreview(requestBodyText)"></pre>
+      </template>
     </div>
     <div v-if="row.assertions?.length" style="margin-bottom:8px">
       <div style="font-weight:500;font-size:12px;color:#555;margin-bottom:5px">断言结果</div>
@@ -117,7 +120,10 @@
         <el-button size="small" text style="margin-left:auto;height:18px;font-size:11px;color:#999;padding:0"
           @click="copyResponseText(row.response_preview)">复制</el-button>
       </div>
-      <pre v-if="respOpen" class="response-preview-code" v-html="formatResponsePreview(row.response_preview)"></pre>
+      <template v-if="respOpen">
+        <json-tree-view v-if="isFullJson(row.response_preview)" :text="row.response_preview" />
+        <pre v-else class="response-preview-code" v-html="formatResponsePreview(row.response_preview)"></pre>
+      </template>
     </div>
   </div>
 </template>
@@ -125,9 +131,10 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import JsonTreeView from './JsonTreeView.vue'
 import {
   matchTypeLabel, varRef, setupStatusText,
-  isJsonResponse, formatResponsePreview, formatVarValue,
+  isJsonResponse, isFullJson, formatResponsePreview, formatVarValue,
 } from './resultFormat'
 
 // 单条接口执行/报告结果对象：字段由执行器返回并原样入库，

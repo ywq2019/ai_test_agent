@@ -26,7 +26,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api.routes import test_plans as tp
-from api.report_render import assertion_text, build_plan_report_html
+from api.report_render import assertion_text, build_plan_report_html, group_csv_rows
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PID = 91
@@ -464,6 +464,68 @@ def test_report_render_no_longer_uses_field_comparator():
     import api.report_render as rr
     src = inspect.getsource(rr)
     assert "comparator" not in src.replace("旧渲染取 field/comparator 永远为空", "")
+
+
+# ── CSV 参数 ↔ 结果对照（CI/CD 报告与单测执行同款）─────────────────────
+
+def test_group_csv_rows_key_and_column_order():
+    """分组键 = dataset_id + row_index：同 row 不同数据集不合并；无 row 的明细不入组；
+    参数列取并集按首现序。"""
+    details = [
+        _detail(row_index=1, dataset_id=1, _csv_row={"a": 1}),
+        _detail(row_index=1, dataset_id=2, _csv_row={"b": 2}),
+        _detail(row_index=1, dataset_id=1, _csv_row={"a": 1}),
+        _detail(),
+    ]
+    groups, cols = group_csv_rows(details)
+    assert len(groups) == 2 and cols == ["a", "b"]
+    assert len(groups[0]["results"]) == 2 and len(groups[1]["results"]) == 1
+
+
+def test_html_csv_comparison_renders_groups_chain_and_rowvars():
+    details = [
+        _detail(step=1, case_name="登录", row_index=1, row_total=2, dataset_id=7,
+                _csv_row={"user": "a", "pwd": "1"}, extracted_vars={"token": "t1"}),
+        _detail(step=2, case_name="查询", row_index=1, row_total=2, dataset_id=7,
+                _csv_row={"user": "a", "pwd": "1"}, status="failed",
+                extracted_vars={"token": "t9", "id": 9}),
+        _detail(step=1, case_name="登录", row_index=2, row_total=2, dataset_id=7,
+                _csv_row={"user": "b", "extra": "x"}, extracted_vars={"token": "t2"}),
+        _detail(step=2, case_name="查询", row_index=2, row_total=2, dataset_id=7,
+                _csv_row={"user": "b", "extra": "x"}),
+    ]
+    rdict = {"plan_name": "P", "total": 4, "passed": 3, "failed": 1, "pass_rate": 75,
+             "details": details}
+    html = build_plan_report_html(rdict)
+    assert "参数 ↔ 结果对照" in html
+    assert "行内执行顺序" in html and "1. 登录" in html and "2. 查询" in html
+    assert "#1" in html and "#2" in html
+    # 通过/总：第一行 1/2（查询失败），第二行 2/2
+    assert ">1/2<" in html and ">2/2<" in html
+    # 参数列并集首现序：user → pwd → extra
+    assert html.index(">user<") < html.index(">pwd<") < html.index(">extra<")
+    # 本行变量：行内接力后覆盖前（最终值 token=t9；t1 只允许出现在第一步的提取变量列）
+    assert "本行变量" in html and " = t9</span>" in html and " = t2</span>" in html
+    assert " = t1</span>" not in html
+
+
+def test_html_csv_comparison_escapes_param_and_var_values():
+    d = _detail(row_index=1, row_total=1, _csv_row={"q": "<script>x</script>"},
+                extracted_vars={"v": "<b>y</b>"})
+    rdict = {"plan_name": "P", "total": 1, "passed": 1, "failed": 0, "pass_rate": 100,
+             "details": [d]}
+    html = build_plan_report_html(rdict)
+    assert "&lt;script&gt;x&lt;/script&gt;" in html and "<script>x</script>" not in html
+    assert "&lt;b&gt;y&lt;/b&gt;" in html and "<b>y</b>" not in html
+
+
+def test_html_csv_comparison_hidden_without_rows():
+    """无 CSV 行（空明细 / 纯单行）时对照整块不渲染，保持原报告形态。"""
+    for details in ([], [_detail()]):
+        rdict = {"plan_name": "P", "total": len(details), "passed": len(details),
+                 "failed": 0, "pass_rate": 100 if details else 0, "details": details}
+        html = build_plan_report_html(rdict)
+        assert "参数 ↔ 结果对照" not in html and "行内执行顺序" not in html
 
 
 # ── 前端源码接线 ──────────────────────────────────────────────────────────────

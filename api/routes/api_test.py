@@ -926,6 +926,40 @@ async def generate_api_cases(
     return {"message": "AI生成任务已启动，请通过 WebSocket 接收进度", "project_id": project_id, "ws_client_id": f"api_gen_{project_id}"}
 
 
+@router.get("/api-test/projects/{project_id}/modules/export")
+async def export_module(
+    project_id: int,
+    module: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按模块完整导出：用例全字段 + 前置依赖闭包 + 脚本/数据集/附件/全局变量。
+
+    产物是一个 JSON 转移包，走现有「导入」入口即可在别的项目完整还原。
+    不导出项目级鉴权配置（auth_config 常含密钥），Base URL 由目标项目自己定。
+    """
+    proj = (await db.execute(select(ApiProject).where(ApiProject.id == project_id))).scalar_one_or_none()
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    await check_access(db, proj, current_user, "接口项目")
+
+    from skills.module_transfer import build_module_bundle
+    try:
+        bundle = await build_module_bundle(db, proj, module)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    import json as _json
+    from urllib.parse import quote
+    from fastapi import Response
+    fname = f"module_{module}_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    return Response(
+        content=_json.dumps(bundle, ensure_ascii=False, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+    )
+
+
 @router.post("/api-test/projects/{project_id}/cases/import")
 async def import_cases(
     project_id: int,
@@ -933,7 +967,7 @@ async def import_cases(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """导入 Postman Collection v2.1 或 HAR 文件为接口用例。"""
+    """导入接口用例：Postman Collection v2.1 / HAR / 本平台模块转移包（自动识别）。"""
     proj_r = await db.execute(select(ApiProject).where(ApiProject.id == project_id))
     proj = proj_r.scalar_one_or_none()
     if not proj:
@@ -945,6 +979,22 @@ async def import_cases(
         content = content_bytes.decode("utf-8")
     except UnicodeDecodeError:
         content = content_bytes.decode("utf-8-sig", errors="replace")
+
+    # 模块转移包分流：带 format 标识的走完整还原链路（脚本/数据集/附件/前置重映射）
+    from skills.module_transfer import is_module_bundle, import_module_bundle
+    try:
+        import json as _json
+        maybe_bundle = _json.loads(content)
+    except Exception:
+        maybe_bundle = None
+    if is_module_bundle(maybe_bundle):
+        try:
+            return await import_module_bundle(db, proj, maybe_bundle, username=current_user.username)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.error(f"[module_transfer] 导入失败: {e}", exc_info=True)
+            raise HTTPException(status_code=500, detail=f"模块转移包导入失败: {e}")
 
     try:
         from skills.import_parser import parse_import_file

@@ -82,6 +82,141 @@ def assertion_text(a: dict) -> str:
     return text
 
 
+def group_csv_rows(details: list):
+    """参数 ↔ 结果对照分组：按 (dataset_id, row_index) 首现序分组，与前端 rowGroups 同口径。
+
+    组内明细保持后端「行×链」拉平的执行顺序；参数列取各行 _csv_row 键的并集（首现序）。
+    无 CSV 行时 groups 为空，对照整块不渲染。
+    """
+    groups, index = [], {}
+    for d in details:
+        if not d.get("row_index"):
+            continue
+        key = f"{d.get('dataset_id') or ''}_{d.get('row_index')}"
+        g = index.get(key)
+        if g is None:
+            g = {"row_index": d.get("row_index"), "params": d.get("_csv_row") or {}, "results": []}
+            index[key] = g
+            groups.append(g)
+        g["results"].append(d)
+    cols = []
+    for g in groups:
+        for k in g["params"]:
+            if k not in cols:
+                cols.append(k)
+    return groups, cols
+
+
+def _cell_text(v) -> str:
+    """CSV 单元格 / 变量值 → 可读文本（与前端 cmpCellText 同口径）。"""
+    if v is None or v == "":
+        return "—"
+    if isinstance(v, (dict, list)):
+        import json
+        return json.dumps(v, ensure_ascii=False)
+    return str(v)
+
+
+def _clip(s: str, n: int = 120) -> str:
+    return s[:n] + "…" if len(s) > n else s
+
+
+_PILL_STY = {"passed": "background:#f6ffed;color:#389e0d",
+             "failed": "background:#fff1f0;color:#cf1322"}
+_PILL_LBL = {"passed": "✓ 通过", "failed": "✗ 失败"}
+
+
+def _pill_html(st: str, text: str) -> str:
+    sty = _PILL_STY.get(st, "background:#fffbe6;color:#ad6800")
+    return (f"<span style='display:inline-block;padding:2px 8px;border-radius:10px;"
+            f"font-size:11px;margin:0 4px 2px 0;{sty}'>{text}</span>")
+
+
+def _csv_compare_html(groups: list, cols: list) -> str:
+    """「参数 ↔ 结果对照」区块：每行数据与该行执行链的结果一一对应。
+
+    PDF 是静态产物，没有展开交互：每组的明细子表与本行变量直接全量渲染。
+    """
+    if not groups:
+        return ""
+    # 行内执行顺序：取首组的用例名序列（每行跑的是同一条链，顺序一致）
+    chain_html = "".join(
+        f"<span style='display:inline-block;padding:1px 8px;border-radius:10px;background:#eef2f8;"
+        f"color:#445;font-size:11px;margin:0 6px 2px 0'>{i + 1}. {_esc(r.get('case_name') or '-')}</span>"
+        for i, r in enumerate(groups[0]["results"]))
+    head = ("<th style='width:64px'>数据行</th>"
+            + "".join(f"<th>{_esc(c)}</th>" for c in cols)
+            + "<th>结果对应（执行顺序）</th><th style='width:72px'>通过/总</th>")
+    body = ""
+    for g in groups:
+        results = g["results"]
+        ok = sum(1 for r in results if r.get("status") == "passed")
+        param_tds = "".join(
+            f"<td style='font-size:11px;color:#555;word-break:break-all'>"
+            f"{_esc(_clip(_cell_text(g['params'].get(c))))}</td>"
+            for c in cols)
+        pills = "".join(_pill_html(r.get("status", ""), f"{i + 1}.{_esc(r.get('case_name') or '-')}")
+                        for i, r in enumerate(results))
+        # 组内明细：序/用例/状态码/耗时/结果/断言/提取变量/错误
+        inner_rows = ""
+        row_vars = {}
+        for i, r in enumerate(results, 1):
+            st = r.get("status", "")
+            asr_lines = []
+            for a in (r.get("assertions") or []):
+                ok_a = a.get("passed", True)
+                col = "#389e0d" if ok_a else "#cf1322"
+                asr_lines.append(f"<span style='color:{col}'>{'✓' if ok_a else '✗'} {_esc(assertion_text(a))}</span>")
+            ev = r.get("extracted_vars") or {}
+            row_vars.update(ev)   # 后覆盖前，与行内接力语义一致
+            ev_text = _esc(_clip("、".join(f"{k}={_cell_text(v)}" for k, v in ev.items()))) if ev else "—"
+            inner_rows += (
+                f"<tr>"
+                f"<td style='color:#aaa;text-align:center'>{i}</td>"
+                f"<td style='font-weight:500'>{_esc(r.get('case_name') or '-')}</td>"
+                f"<td style='text-align:center'>{r.get('status_code') if r.get('status_code') is not None else '—'}</td>"
+                f"<td style='text-align:right;color:#666'>{r.get('duration_ms') or 0} ms</td>"
+                f"<td>{_pill_html(st, _PILL_LBL.get(st, st or '—'))}</td>"
+                f"<td style='font-size:11px;line-height:1.8'>{'<br>'.join(asr_lines) or '—'}</td>"
+                f"<td style='font-size:11px;color:#555;word-break:break-all'>{ev_text}</td>"
+                f"<td style='font-size:11px;color:#888;word-break:break-all'>{_esc(str(r.get('error') or '—')[:300])}</td>"
+                f"</tr>"
+            )
+        vars_html = ""
+        if row_vars:
+            items = "".join(
+                f"<div style='margin:2px 0'><span style='color:#0958d9;font-weight:600'>{_esc(k)}</span>"
+                f"<span style='color:#555'> = {_esc(_clip(_cell_text(v), 160))}</span></div>"
+                for k, v in row_vars.items())
+            vars_html = (f"<div style='margin-top:8px;padding:8px 12px;background:#f0f5ff;"
+                         f"border-radius:6px;font-size:11px'>"
+                         f"<div style='font-weight:700;color:#334;margin-bottom:4px'>本行变量（行内接力后的最终值）</div>"
+                         f"{items}</div>")
+        body += (
+            f"<tr>"
+            f"<td style='text-align:center'><span style='display:inline-block;padding:1px 8px;border-radius:10px;"
+            f"background:#e6f4ff;color:#0958d9;font-weight:700;font-size:11px'>#{g['row_index']}</span></td>"
+            f"{param_tds}"
+            f"<td>{pills}</td>"
+            f"<td style='text-align:center'>{ok}/{len(results)}</td>"
+            f"</tr>"
+            f"<tr><td colspan='{len(cols) + 3}' style='background:#f8fafd;padding:10px 14px'>"
+            f"<table><thead><tr><th style='width:36px'>序</th><th>用例</th><th style='width:60px'>状态码</th>"
+            f"<th style='width:72px'>耗时</th><th style='width:72px'>结果</th><th>断言</th>"
+            f"<th>提取变量</th><th>错误</th></tr></thead><tbody>{inner_rows}</tbody></table>"
+            f"{vars_html}</td></tr>"
+        )
+    return f"""
+<div class="section">
+  <h2>🔗 参数 ↔ 结果对照<span style="font-size:11px;color:#999;font-weight:400;margin-left:8px">每行数据与该行执行链的结果一一对应</span></h2>
+  <div style="margin-bottom:10px;font-size:12px;color:#666">行内执行顺序：{chain_html}</div>
+  <table>
+    <thead><tr>{head}</tr></thead>
+    <tbody>{body}</tbody>
+  </table>
+</div>"""
+
+
 def build_plan_report_html(rdict: dict, created_at=None) -> str:
     """把 _plan_report_dict 的结果渲染成完整可打印的 HTML 文档。"""
     from api.routes.api_test import _md_to_html   # 延迟导入，避免路由模块互相拉扯
@@ -141,6 +276,10 @@ def build_plan_report_html(rdict: dict, created_at=None) -> str:
             f"<td style='font-size:11px;line-height:1.8'>{asr_html or '—'}</td>"
             f"</tr>"
         )
+
+    # CSV 传参时补「参数 ↔ 结果对照」分组区块（与单测执行 / 抽屉 / 分享页同款）
+    groups, param_cols = group_csv_rows(details)
+    compare_block = _csv_compare_html(groups, param_cols)
 
     analysis_block = ""
     if analysis:
@@ -203,6 +342,7 @@ tr:nth-child(even) td{{background:#fafbff}}
     <div class="stat"><div class="n" style="color:{pr_color}">{pass_rate}%</div><div class="l">通过率</div></div>
   </div>
 </div>
+{compare_block}
 <div class="section">
   <h2>📋 步骤详情{steps_note}</h2>
   <table>

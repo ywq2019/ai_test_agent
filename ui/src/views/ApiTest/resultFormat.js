@@ -54,6 +54,13 @@ export const isJsonResponse = (text) => {
   return (t.startsWith('{') || t.startsWith('['))
 }
 
+// 能否完整 parse 成 JSON：节点级折叠树渲染用；
+// 后端预览有长度上限，截断的 JSON 回退到文本高亮 pre
+export const isFullJson = (text) => {
+  if (!isJsonResponse(text)) return false
+  try { JSON.parse(text); return true } catch { return false }
+}
+
 // 被截断的 JSON（后端预览有长度上限）无法整体 parse，退回单行原文会又长又难读。
 // 这里做一次"尽力美化"：按 {}[] 换行缩进、逗号后换行、冒号后补空格，
 // 同时严格跟踪字符串状态，绝不把某个字符串值（如很长的 content 正文）从中间拆开。

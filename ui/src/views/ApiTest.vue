@@ -47,16 +47,18 @@
             <el-button type="warning" plain @click="showCodeAnalyzeDialog">
               <el-icon style="margin-right:4px"><Document /></el-icon>代码可行性分析
             </el-button>
-            <!-- 导入按钮 -->
+            <!-- 导入按钮：Postman/HAR 与本平台模块转移包自动识别 -->
             <el-upload
               :show-file-list="false"
               accept=".json,.har"
               :before-upload="handleImportFile"
               style="display:inline-block"
             >
-              <el-button :loading="importing">
-                <el-icon style="margin-right:4px"><Upload /></el-icon>导入
-              </el-button>
+              <el-tooltip content="支持 Postman Collection / HAR / 本平台模块导出包（.json，自动识别）" placement="top" :show-after="300">
+                <el-button :loading="importing">
+                  <el-icon style="margin-right:4px"><Upload /></el-icon>导入
+                </el-button>
+              </el-tooltip>
             </el-upload>
             <el-button type="danger" :icon="Delete" @click="() => deleteCases()"
               :disabled="selectedCases.length === 0">删除选中({{ selectedCases.length }})</el-button>
@@ -131,6 +133,12 @@
                       <el-icon class="group-expand-icon" :class="{ expanded: expandedGroups[row.id] }"><ArrowRight /></el-icon>
                       <span class="group-cell-path">{{ row.module }}</span>
                       <el-tag type="primary" size="small" effect="plain" style="margin-left:10px;flex-shrink:0">{{ row._count }} 个用例</el-tag>
+                      <el-tooltip content="完整导出本模块：用例全部配置 + 前置用例 + 脚本/数据集/附件，到其他项目用「导入」即可完整还原" placement="top" :show-after="300">
+                        <el-button size="small" text type="primary" style="margin-left:8px;flex-shrink:0;height:20px;padding:0 4px"
+                          @click.stop="exportModule(row.module)">
+                          <el-icon style="margin-right:2px"><Download /></el-icon>导出
+                        </el-button>
+                      </el-tooltip>
                     </div>
                   </div>
                 </template>
@@ -1310,8 +1318,8 @@ async def create_order(user_id: int, product_id: int, quantity: int):
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Edit, Delete, MagicStick, VideoPlay, Refresh, Loading, View, Document, DocumentAdd, WarningFilled, Warning, SuccessFilled, CircleCloseFilled, ArrowRight, ArrowUp, ArrowDown, Upload, More, CopyDocument } from '@element-plus/icons-vue'
-import { apiTestApi, scriptApi, gvarApi, downloadPdf } from '../api'
+import { Plus, Edit, Delete, MagicStick, VideoPlay, Refresh, Loading, View, Document, DocumentAdd, WarningFilled, Warning, SuccessFilled, CircleCloseFilled, ArrowRight, ArrowUp, ArrowDown, Upload, Download, More, CopyDocument } from '@element-plus/icons-vue'
+import { apiTestApi, scriptApi, gvarApi, downloadPdf, readApiError } from '../api'
 import { useRouter } from 'vue-router'
 import { marked } from 'marked'
 import ScriptDialog from './ApiTest/ScriptDialog.vue'
@@ -1683,6 +1691,26 @@ const handleImportFile = async (file) => {
     importing.value = false
   }
   return false  // 阻止 el-upload 自动上传
+}
+
+// 按模块完整导出：后端把用例全字段+前置闭包+脚本/数据集/附件/全局变量打包成 JSON，
+// 到其他项目点「导入」选这个文件即可完整还原（同名用例复用，重复导入不产生重复）
+const exportModule = async (moduleName) => {
+  if (!currentProject.value || !moduleName) return
+  try {
+    const blob = await apiTestApi.exportModule(currentProject.value.id, moduleName)
+    const url = URL.createObjectURL(new Blob([blob], { type: 'application/json' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `module_${moduleName}_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    setTimeout(() => URL.revokeObjectURL(url), 10000)
+    ElMessage.success(`模块「${moduleName}」已导出，到其他项目用「导入」可完整还原`)
+  } catch (e) {
+    ElMessage.error('导出失败：' + await readApiError(e))
+  }
 }
 
 // 数据集：绑定在用例上（用例编辑弹窗里选择/上传），单测执行自动按行遍历；这里只留管理弹窗的状态
