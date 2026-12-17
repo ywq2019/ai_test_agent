@@ -58,6 +58,7 @@ DEFAULT_MODULES = [
     "test_mock_template",
     "test_mock_ai_parse",
     "test_gen_biz_code_assertion",
+    "test_case_order",
     "test_case_setup_prerequisite",
     "test_data_driven_chain",
     "test_exec_order",

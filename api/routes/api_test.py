@@ -253,6 +253,7 @@ def _case_dict(c: ApiCase) -> dict:
         "body_type": c.body_type or "json", "body": c.body, "body_raw": c.body_raw or "",
         "assertions": c.assertions, "var_extracts": c.var_extracts or [],
         "priority": c.priority, "enabled": c.enabled, "description": c.description or "",
+        "sort_order": c.sort_order,  # 手动排序序号，None=未排过序
         "timeout_ms": c.timeout_ms,  # None=使用执行引擎默认值(30s)
         "dataset_id": c.dataset_id,  # 默认数据集，不传文件也能跑数据驱动
         "setup_cases": _clean_setup_list(c.setup_cases),  # 用例级前置，执行本条前先跑这些
@@ -267,6 +268,20 @@ def _script_dict(s: CustomScript) -> dict:
         "description": s.description, "code": s.code,
         "created_at": s.created_at.isoformat() if s.created_at else "",
     }
+
+
+def _case_order_clause():
+    """用例列表序：手动排过序的按 sort_order 在前，未排序（NULL，含新建用例）
+    按 created_at 追加在后。旧库全 NULL 时等价于旧的 created_at 序，行为零变化。"""
+    return (ApiCase.sort_order.is_(None), ApiCase.sort_order, ApiCase.created_at)
+
+
+def _case_order_map(existing_ids: list, ordered_ids: list) -> dict:
+    """校验重排请求：必须不重不漏覆盖项目全部用例，返回 {id: 新序号}。
+    缺漏/重复/外来 id 一律拒绝，避免写半截顺序把列表搞乱。"""
+    if len(ordered_ids) != len(existing_ids) or set(ordered_ids) != set(existing_ids):
+        raise ValueError("case_ids 必须不重不漏包含该项目全部用例")
+    return {cid: i for i, cid in enumerate(ordered_ids)}
 
 
 def _order_cases_by_selection(cases: list, case_ids: list) -> list:
@@ -530,7 +545,7 @@ async def list_all_cases_grouped(
     all_cases = (await db.execute(
         select(ApiCase)
         .where(ApiCase.project_id.in_(project_ids))
-        .order_by(ApiCase.project_id, ApiCase.created_at)
+        .order_by(ApiCase.project_id, *_case_order_clause())
     )).scalars().all()
     # Python 端按 project_id 分组
     from collections import defaultdict
@@ -585,7 +600,7 @@ async def list_api_cases(project_id: int, db: AsyncSession = Depends(get_db), cu
         raise HTTPException(status_code=404, detail="项目不存在")
     await check_access(db, proj, current_user, "接口项目")
     result = await db.execute(
-        select(ApiCase).where(ApiCase.project_id == project_id).order_by(ApiCase.created_at)
+        select(ApiCase).where(ApiCase.project_id == project_id).order_by(*_case_order_clause())
     )
     return [_case_dict(c) for c in result.scalars().all()]
 
@@ -668,6 +683,26 @@ async def delete_api_cases(ids: List[int], db: AsyncSession = Depends(get_db),
     await db.execute(sql_del(ApiCase).where(ApiCase.id.in_(ids)))
     await db.commit()
     return {"message": f"已删除 {len(ids)} 条用例"}
+
+
+@router.put("/api-test/projects/{project_id}/cases/order")
+async def reorder_api_cases(project_id: int, data: dict, db: AsyncSession = Depends(get_db),
+                            current_user: User = Depends(get_current_user)):
+    """保存用例手动顺序（模块内上移/下移）：前端传分组平铺后的全量 id 序，
+    后端全量重编号，保证模块间相对顺序与组内顺序都按界面所见落库。"""
+    proj = (await db.execute(select(ApiProject).where(ApiProject.id == project_id))).scalar_one_or_none()
+    if not proj:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    await check_access(db, proj, current_user, "接口项目")
+    rows = (await db.execute(select(ApiCase).where(ApiCase.project_id == project_id))).scalars().all()
+    try:
+        order_map = _case_order_map([c.id for c in rows], data.get("case_ids") or [])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    for c in rows:
+        c.sort_order = order_map[c.id]
+    await db.commit()
+    return {"message": "顺序已保存"}
 
 
 # ── AI 生成用例 ───────────────────────────────────────────────────────────────
@@ -1998,7 +2033,7 @@ async def execute_api_cases(
     q = select(ApiCase).where(ApiCase.project_id == project_id)
     if case_ids:
         q = q.where(ApiCase.id.in_(case_ids))
-    q = q.order_by(ApiCase.created_at)
+    q = q.order_by(*_case_order_clause())
     cases = [_case_dict(c) for c in (await db.execute(q)).scalars().all()]
     # 执行序 = 勾选序：结果表与报告按执行顺序排列，序号列才对得上界面
     cases = _order_cases_by_selection(cases, case_ids)
@@ -2254,6 +2289,7 @@ async def run_load_test(
             q = select(ApiCase).where(ApiCase.project_id == project_id, ApiCase.enabled == True)
             if case_ids:
                 q = q.where(ApiCase.id.in_(case_ids))
+            q = q.order_by(*_case_order_clause())
             cases = [_case_dict(c) for c in (await s.execute(q)).scalars().all()]
 
         async def metrics_cb(m):

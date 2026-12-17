@@ -175,6 +175,8 @@ export const apiTestApi = {
   createCase: (data) => api.post('/api-test/cases', data),
   updateCase: (id, data) => api.put(`/api-test/cases/${id}`, data),
   deleteCases: (ids) => api.delete('/api-test/cases', { data: ids }),
+  // 模块内上移/下移后保存全量顺序（分组平铺后的 id 序）
+  reorderCases: (projectId, caseIds) => api.put(`/api-test/projects/${projectId}/cases/order`, { case_ids: caseIds }),
   generateCases: (projectId, data) => api.post(`/api-test/projects/${projectId}/cases/generate`, data, { timeout: 300000 }),
   // 生成任务状态：切菜单会把本页卸载、WS 一起关掉，回来靠它把进度与结果接回来
   genStatus: (projectId) => api.get(`/api-test/projects/${projectId}/gen-status`),

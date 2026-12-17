@@ -187,7 +187,13 @@
                       </el-button>
                       <template #dropdown>
                         <el-dropdown-menu>
-                          <el-dropdown-item @click="goMockFromCase(row)">
+                          <el-dropdown-item :disabled="!canMoveCase(row, -1)" @click="moveCase(row, -1)">
+                            <el-icon><ArrowUp /></el-icon>上移
+                          </el-dropdown-item>
+                          <el-dropdown-item :disabled="!canMoveCase(row, 1)" @click="moveCase(row, 1)">
+                            <el-icon><ArrowDown /></el-icon>下移
+                          </el-dropdown-item>
+                          <el-dropdown-item divided @click="goMockFromCase(row)">
                             <div style="display:flex;align-items:flex-start;gap:6px;padding:0 2px">
                               <el-icon style="margin-top:3px"><MagicStick /></el-icon>
                               <div style="line-height:1.35">
@@ -1304,7 +1310,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Edit, Delete, MagicStick, VideoPlay, Refresh, Loading, View, Document, DocumentAdd, WarningFilled, Warning, SuccessFilled, CircleCloseFilled, ArrowRight, Upload, More, CopyDocument } from '@element-plus/icons-vue'
+import { Plus, Edit, Delete, MagicStick, VideoPlay, Refresh, Loading, View, Document, DocumentAdd, WarningFilled, Warning, SuccessFilled, CircleCloseFilled, ArrowRight, ArrowUp, ArrowDown, Upload, More, CopyDocument } from '@element-plus/icons-vue'
 import { apiTestApi, scriptApi, gvarApi, downloadPdf } from '../api'
 import { useRouter } from 'vue-router'
 import { marked } from 'marked'
@@ -2231,6 +2237,34 @@ const duplicateCase = (row) => {
   editingCase.value = { ...row, id: null, name: `${row.name} 副本` }
   caseDialogVisible.value = true
   loadBuiltinFns()
+}
+
+// ── 用例手动排序：模块内上移/下移，保存时按分组平铺全量重编号 ──
+// 执行序=勾选序=列表序，所以调完顺序后单测/压测的默认执行顺序也跟着变
+const caseGroupOf = (row) => casesGrouped.value.find(g => g.module === (row.module || '通用'))
+const canMoveCase = (row, dir) => {
+  const children = caseGroupOf(row)?.children || []
+  const i = children.findIndex(c => c.id === row.id)
+  return i >= 0 && i + dir >= 0 && i + dir < children.length
+}
+const movingCaseOrder = ref(false)
+const moveCase = async (row, dir) => {
+  if (movingCaseOrder.value || !canMoveCase(row, dir)) return
+  const groups = casesGrouped.value.map(g => ({ module: g.module, children: [...g.children] }))
+  const children = groups.find(g => g.module === (row.module || '通用')).children
+  const i = children.findIndex(c => c.id === row.id)
+  ;[children[i], children[i + dir]] = [children[i + dir], children[i]]
+  const ordered = groups.flatMap(g => g.children)
+  movingCaseOrder.value = true
+  try {
+    await apiTestApi.reorderCases(currentProject.value.id, ordered.map(c => c.id))
+    cases.value = ordered   // 复用同一批行对象，表格勾选状态不丢
+    ElMessage.success('顺序已保存')
+  } catch (e) {
+    ElMessage.error('保存顺序失败：' + (e?.response?.data?.detail || e?.message || ''))
+  } finally {
+    movingCaseOrder.value = false
+  }
 }
 
 // 每种 body 类型独立保存草稿，切换时不丢数据

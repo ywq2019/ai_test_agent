@@ -300,6 +300,7 @@ def _fake_case(case_id, setup_refs=None):
         headers=None, params=None, body_type="json", body=None, body_raw="",
         assertions=None, var_extracts=None, priority="P1", enabled=True,
         description="", dataset_id=None, timeout_ms=None, created_at=None,
+        sort_order=None,
         setup_cases=setup_refs or [], poll_config=None)
 
 

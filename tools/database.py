@@ -165,6 +165,9 @@ class ApiCase(Base):
     # {path, expect, mode(equals/contains/exists/not_empty), interval_ms, max_wait_ms}
     # 执行时首发请求后若条件未满足，按 interval 重发同一请求直到满足或超时
     poll_config = Column(JSON, nullable=True)
+    # 模块内手动排序序号：NULL=从未排过序（按 created_at 排在已排序用例之后），
+    # 重排时后端按项目全量写连续序号；新建用例保持 NULL 自然追加到末尾
+    sort_order = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -530,6 +533,8 @@ async def init_database():
         "ALTER TABLE api_cases ADD COLUMN setup_cases JSON",
         # 轮询等待配置（异步任务"创建→查询结果"接口对，需等到 done 再取结果）
         "ALTER TABLE api_cases ADD COLUMN poll_config JSON",
+        # 用例手动排序（模块内上移/下移）
+        "ALTER TABLE api_cases ADD COLUMN sort_order INTEGER",
     ]:
         try:
             async with engine.begin() as conn:
