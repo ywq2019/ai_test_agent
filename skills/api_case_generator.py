@@ -235,15 +235,16 @@ def enforce_biz_code_assertion(
             断言原样保留，没写则只补 exists（校验统一响应体形态）。
     """
     code_path = _find_biz_code_path(real_json)
+    changed = _sanitize_biz_msg_assertions(case, real_json, is_normal, warnings_out)
     if not code_path:
-        return False
+        return changed
     assertions = list(case.get("assertions") or [])
     idx = next((i for i, a in enumerate(assertions) if isinstance(a, dict)
                 and a.get("type") == "json_path" and a.get("path") == code_path), None)
 
     if not is_normal:
         if idx is not None:
-            return False
+            return changed
         assertions.append({"type": "json_path", "path": code_path,
                            "expected": None, "match_type": "exists"})
         case["assertions"] = assertions
@@ -265,10 +266,57 @@ def enforce_biz_code_assertion(
         case["assertions"] = assertions
         return True
     if old.get("expected") == expected and old.get("match_type", "equals") == "equals":
-        return False
+        return changed
     assertions[idx] = new_assertion
     case["assertions"] = assertions
     return True
+
+
+def _sanitize_biz_msg_assertions(
+    case: Dict,
+    real_json: Any,
+    is_normal: bool,
+    warnings_out: Optional[List[str]] = None,
+) -> bool:
+    """正常流不得把失败措辞的 msg/message 固化成 equals 预期。
+
+    生成期探测自身可能是失败态（如探测参数不全拿到 code=1/msg=Invalid Parameter），
+    _correct_group 会用探测真实值覆盖 expected，而业务码安全网只纠 code 层，
+    msg 层的失败措辞会漏网——执行期参数正确返回 ok 时必红。这里同路径探测值
+    是成功措辞就改用探测值，否则降级 exists 并告警人工核对。
+    异常流的失败措辞预期是合法语义，不动。
+    """
+    if not is_normal:
+        return False
+    changed = False
+    notes: List[str] = []
+    for a in case.get("assertions") or []:
+        if not isinstance(a, dict) or a.get("type") != "json_path":
+            continue
+        if _leaf_key(a.get("path", "")).lower() not in _BIZ_MSG_KEYS:
+            continue
+        if a.get("match_type", "equals") != "equals":
+            continue
+        exp = a.get("expected")
+        if not isinstance(exp, str) or not _biz_msg_indicates_failure({"msg": exp}):
+            continue
+        probe_val = (_json_path_get(real_json, a.get("path"), None)
+                     if isinstance(real_json, dict) else None)
+        if isinstance(probe_val, str) and not _biz_msg_indicates_failure({"msg": probe_val}):
+            a["expected"] = probe_val
+            notes.append(f"{a.get('path')} 预期改用探测成功措辞 {probe_val!r}")
+        else:
+            a["match_type"] = "exists"
+            a["expected"] = None
+            notes.append(f"{a.get('path')} 预期 {exp!r} 是失败措辞，正常流不得固化，"
+                         f"已降级 exists，请人工核对成功措辞后改回 equals")
+        changed = True
+    if notes:
+        warn = "；".join(notes)
+        case["_biz_warning"] = (case["_biz_warning"] + "；" + warn) if case.get("_biz_warning") else warn
+        if warnings_out is not None:
+            warnings_out.append(f"{case.get('name') or case.get('path') or '用例'}：{warn}")
+    return changed
 
 
 def degrade_assertions_without_probe(assertions: List[Dict]) -> List[Dict]:
@@ -1324,6 +1372,7 @@ class ApiCaseGenerator:
                     f"\n【重要】上述响应只是接口当前返回的真实结果，其业务码 {code_path}={val!r} 是失败态，"
                     f"说明探测用的参数/前置状态并未走通业务（例如取消点赞前未点赞）。"
                     f"正常流用例请断言业务成功码（未知则用 0），绝不要把 {val!r} 写成正常流预期；"
+                    f"msg/message 等提示语同理，不要把失败措辞（如 Invalid Parameter）写成正常流 equals 预期；"
                     f"只有验证该失败分支的用例才可以断言 {val!r}。\n"
                 )
             elif kind == "unknown":
@@ -1344,6 +1393,7 @@ class ApiCaseGenerator:
             "- json_path 的 expected 值必须与上方真实响应中的对应值完全一致\n"
             "- 对关键业务字段（如 code、status、success 等）必须断言\n"
             "- 必须断言统一响应体的业务码字段（如 $.code）：HTTP 200 不代表业务成功\n"
+            "- msg/message 等提示语字段：正常流禁止把失败措辞（如 Invalid Parameter）写成 equals 预期\n"
             "- reqId / traceId / timestamp / token 等每次请求都变的字段禁止做 equals 断言\n"
         )
 
@@ -1856,7 +1906,8 @@ class ApiCaseGenerator:
             f"4. 若 HTTP 是 2xx 但响应体业务码（code/errCode 等）是失败态，"
             f"说明请求参数或前置状态不满足（例如取消点赞前必须先点赞）："
             f"请据此修正 body / params，而不是修改断言去迁就失败结果\n"
-            f"5. 禁止把业务码断言的 expected 改成失败值"
+            f"5. 禁止把业务码断言的 expected 改成失败值；msg/message 等提示语字段同理，"
+            f"禁止把 Invalid Parameter 之类失败措辞固化成正常流 equals 预期"
         )
 
         before_assertions = dict(case)
@@ -1870,6 +1921,9 @@ class ApiCaseGenerator:
                 case.update(fixed)
                 # AI 只该改请求，不该把业务码预期改成探测到的失败值（那等于把缺陷判成通过）
                 self._preserve_biz_code_assertion(case, before_assertions)
+                # msg 层同口径：AI 把失败措辞写成正常流 equals 预期时同样纠偏
+                if re.search(r'正常|normal|happy|success', case.get("scenario", ""), re.IGNORECASE):
+                    _sanitize_biz_msg_assertions(case, actual_body, True)
                 fixed_count[0] += 1
                 logger.info(f"[self_correct] fixed {method} {path}: {actual_status} → expected updated")
                 return case

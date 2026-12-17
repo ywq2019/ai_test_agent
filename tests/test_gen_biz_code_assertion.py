@@ -388,3 +388,101 @@ def test_probe_section_clean_for_success_response():
     # 无业务码包装的接口：提示词不出现业务码相关告警，保持原有行为
     plain = ApiCaseGenerator()._build_probe_section(_probe_of({"data": {"id": 1}}))
     assert "【重要】" not in plain and "【注意】" not in plain
+
+
+# ── msg 失败措辞不得固化成正常流预期（case 144「案例详情-正常查询」实测回归） ──
+# 生成期探测参数不全拿到 {"code":1,"msg":"Invalid Parameter"}，_correct_group 用探测
+# 真实值覆盖 expected，业务码安全网只纠 code 层 → $.msg="Invalid Parameter" 漏网入库，
+# 执行期参数正确返回 ok 必红。
+
+PROBE_INVALID = {"code": 1, "msg": "Invalid Parameter"}   # 探测失败态（code=1 语义 unknown）
+PROBE_OK_MSG = {"code": 0, "msg": "ok"}
+
+
+def _msg_case(expected="Invalid Parameter", match="equals"):
+    return {"name": "案例详情-正常查询", "scenario": "正常流-正常查询", "assertions": [
+        {"type": "status_code", "expected": 200},
+        {"type": "json_path", "path": "$.code", "expected": 0, "match_type": "equals"},
+        {"type": "json_path", "path": "$.msg", "expected": expected, "match_type": match},
+    ]}
+
+
+def test_sanitize_msg_downgrades_failure_wording_when_probe_failed():
+    # 探测本身就是失败措辞 → 无从得知成功措辞，降级 exists + 告警人工核对
+    case = _msg_case()
+    warnings = []
+    assert acg._sanitize_biz_msg_assertions(case, PROBE_INVALID, True, warnings) is True
+    msg_a = case["assertions"][2]
+    assert msg_a["match_type"] == "exists" and msg_a["expected"] is None
+    assert "Invalid Parameter" in case["_biz_warning"]
+    assert len(warnings) == 1 and "案例详情-正常查询" in warnings[0]
+
+
+def test_sanitize_msg_uses_probe_success_wording():
+    # 同路径探测值是成功措辞 → 直接改用探测值，保持 equals 强校验
+    case = _msg_case()
+    assert acg._sanitize_biz_msg_assertions(case, PROBE_OK_MSG, True, []) is True
+    msg_a = case["assertions"][2]
+    assert msg_a["expected"] == "ok" and msg_a["match_type"] == "equals"
+
+
+def test_sanitize_msg_noop_for_abnormal_success_or_non_equals():
+    # 异常流的失败措辞预期是合法语义，不动
+    abnormal = _msg_case()
+    before = [dict(a) for a in abnormal["assertions"]]
+    assert acg._sanitize_biz_msg_assertions(abnormal, PROBE_OK_MSG, False, []) is False
+    assert abnormal["assertions"] == before
+    # 正常流预期已是成功措辞 → 不动
+    ok = _msg_case(expected="ok")
+    before2 = [dict(a) for a in ok["assertions"]]
+    assert acg._sanitize_biz_msg_assertions(ok, PROBE_INVALID, True, []) is False
+    assert ok["assertions"] == before2
+    # 非 equals（contains 等）不在纠偏范围
+    contains = _msg_case(match="contains")
+    assert acg._sanitize_biz_msg_assertions(contains, PROBE_INVALID, True, []) is False
+
+
+def test_enforce_covers_msg_layer_even_when_code_already_correct():
+    # case 144 实况：code 层已被安全网纠成 0，msg 层此前漏网 → 现在 enforce 一并覆盖
+    case = _msg_case()
+    warnings = []
+    assert enforce_biz_code_assertion(case, PROBE_INVALID, True, [], warnings) is True
+    assert case["assertions"][1]["expected"] == 0            # code 层维持成功码
+    msg_a = case["assertions"][2]
+    assert msg_a["match_type"] == "exists" and msg_a["expected"] is None
+    assert any("Invalid Parameter" in w for w in warnings)
+
+
+def test_enforce_msg_layer_works_without_biz_code_wrapper():
+    # 响应体没有业务码字段（code_path 为空）时，msg 失败措辞仍要被纠偏
+    case = {"name": "c", "assertions": [
+        {"type": "status_code", "expected": 200},
+        {"type": "json_path", "path": "$.message", "expected": "Invalid Parameter",
+         "match_type": "equals"},
+    ]}
+    changed = enforce_biz_code_assertion(case, {"message": "Invalid Parameter"}, True, [], [])
+    assert changed is True
+    assert case["assertions"][1]["match_type"] == "exists"
+
+
+def test_correct_group_normal_flow_msg_not_baked_from_failed_probe():
+    # 端到端：探测失败态 code=1/Invalid Parameter，落库断言里不得有 equals 失败措辞的 msg
+    calls = []
+    g = _gen_with_probe(_probe_of(PROBE_INVALID), calls)
+    cases = [{"name": "案例详情-正常查询", "scenario": "正常流-正常查询",
+              "method": "GET", "path": "/case/detail", "headers": {},
+              "assertions": [{"type": "status_code", "expected": 200}]}]
+    asyncio.run(g._correct_group("https://x", "GET", "/case/detail", cases, {}))
+    assertions = cases[0]["assertions"]
+    code_a = next(a for a in assertions if a.get("path") == "$.code")
+    assert code_a["expected"] == 0 and code_a["match_type"] == "equals"
+    for a in assertions:
+        if _leaf_key(a.get("path", "")).lower() in ("msg", "message"):
+            assert not (a.get("match_type", "equals") == "equals"
+                        and a.get("expected") == "Invalid Parameter")
+
+
+def test_probe_section_warns_against_failure_msg_wording():
+    section = ApiCaseGenerator()._build_probe_section(_probe_of(PROBE_INVALID))
+    assert "Invalid Parameter" in section                 # 明确点名失败措辞
+    assert "msg/message 等提示语" in section
