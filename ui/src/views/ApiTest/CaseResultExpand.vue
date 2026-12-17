@@ -9,10 +9,12 @@
         <strong style="font-size:12px;color:#555">请求参数</strong>
         <span style="background:#f0f5ff;color:#2f54eb;border-radius:3px;padding:0 5px;font-size:11px;line-height:18px">{{ bodyTypeLabel }}</span>
         <span v-if="row.body_type === 'multipart'" style="font-size:11px;color:#999">文件字段为附件库引用，发送时替换为真实字节</span>
+        <el-button size="small" text style="height:18px;font-size:11px;color:#1677ff;padding:0"
+          @click="reqOpen = !reqOpen">{{ reqOpen ? '收起 ▲' : `展开 ▼（${requestBodyText.length} 字符）` }}</el-button>
         <el-button size="small" text style="margin-left:auto;height:18px;font-size:11px;color:#999;padding:0"
           @click="copyResponseText(requestBodyText)">复制</el-button>
       </div>
-      <pre class="response-preview-code request-body-code" v-html="formatResponsePreview(requestBodyText)"></pre>
+      <pre v-if="reqOpen" class="response-preview-code request-body-code" v-html="formatResponsePreview(requestBodyText)"></pre>
     </div>
     <div v-if="row.assertions?.length" style="margin-bottom:8px">
       <div style="font-weight:500;font-size:12px;color:#555;margin-bottom:5px">断言结果</div>
@@ -110,16 +112,18 @@
         <span v-if="isJsonResponse(row.response_preview)"
           style="background:#e6f4ff;color:#1677ff;border-radius:3px;padding:0 5px;font-size:11px;line-height:18px">JSON</span>
         <span v-else style="background:#f0f0f0;color:#888;border-radius:3px;padding:0 5px;font-size:11px;line-height:18px">Text</span>
+        <el-button size="small" text style="height:18px;font-size:11px;color:#1677ff;padding:0"
+          @click="respOpen = !respOpen">{{ respOpen ? '收起 ▲' : `展开 ▼（${String(row.response_preview).length} 字符）` }}</el-button>
         <el-button size="small" text style="margin-left:auto;height:18px;font-size:11px;color:#999;padding:0"
           @click="copyResponseText(row.response_preview)">复制</el-button>
       </div>
-      <pre class="response-preview-code" v-html="formatResponsePreview(row.response_preview)"></pre>
+      <pre v-if="respOpen" class="response-preview-code" v-html="formatResponsePreview(row.response_preview)"></pre>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   matchTypeLabel, varRef, setupStatusText,
@@ -148,6 +152,17 @@ const requestBodyText = computed(() => {
 const bodyTypeLabel = computed(() => ({
   json: 'JSON', form: 'Form', raw: 'Raw', multipart: 'Multipart',
 }[props.row.body_type] || props.row.body_type || 'JSON'))
+
+// 长文本默认收起：几千字的 prompt/响应会撑满屏，需要时再展开；短内容保持展开。
+// v-if 而非 v-show：收起时不渲染高亮 HTML，大 JSON 也不白费性能。
+const AUTO_COLLAPSE_CHARS = 1200
+const reqOpen = ref(requestBodyText.value.length <= AUTO_COLLAPSE_CHARS)
+const respOpen = ref(String(props.row.response_preview || '').length <= AUTO_COLLAPSE_CHARS)
+// 同一实例被复用到另一行时重置折叠态，避免上一行的手动收起影响新行
+watch(() => props.row, () => {
+  reqOpen.value = requestBodyText.value.length <= AUTO_COLLAPSE_CHARS
+  respOpen.value = String(props.row.response_preview || '').length <= AUTO_COLLAPSE_CHARS
+})
 
 const copyResponseText = (text) => {
   navigator.clipboard.writeText(text).then(() => ElMessage.success('已复制')).catch(() => ElMessage.error('复制失败'))
