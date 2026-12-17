@@ -347,3 +347,61 @@ def test_to_json_plain_text_gets_quoted():
 def test_to_json_in_builtin_catalog():
     from skills.param_resolver import BUILTIN_FUNCTIONS
     assert any("to_json" in f["value"] for f in BUILTIN_FUNCTIONS)
+
+
+# ── RAW_ARGS 原始入参模式：长 JSON 入参不拆逗号、不丢空格 ──────────────────────
+# 背景：默认逗号拆参 + strip 拼回会丢掉字符串值里「逗号后的空格」，
+# 校验器提示词要求精确数字符，文本被改坏会误判 LENGTH。
+
+def test_raw_args_script_receives_unsplit_text():
+    from skills.param_resolver import _exec_custom_fn
+    scripts = [{"name": "echo_raw", "code": "RAW_ARGS = True\ndef echo_raw(*args): return args[0]"}]
+    text = '{"a": "hello, world", "b": [1, 2]}'
+    assert _exec_custom_fn("echo_raw", text, scripts) == text   # 逗号与空格原样保留
+
+
+def test_raw_args_default_split_behavior_unchanged():
+    from skills.param_resolver import _exec_custom_fn
+    scripts = [{"name": "join3", "code": "def join3(*args): return '|'.join(args)"}]
+    assert _exec_custom_fn("join3", "a, b ,c", scripts) == "a|b|c"   # 旧拆参行为不变
+
+
+def test_raw_args_empty_args_still_empty():
+    from skills.param_resolver import _exec_custom_fn
+    scripts = [{"name": "cnt", "code": "RAW_ARGS = True\ndef cnt(*args): return len(args)"}]
+    assert _exec_custom_fn("cnt", "  ", scripts) == "0"
+
+
+def test_raw_args_end_to_end_via_resolve_str():
+    import json
+    from skills.param_resolver import resolve_str
+    # 模拟校验链：字典变量展开成 JSON 文本后进函数，字符串值里的逗号+空格必须完整
+    scripts = [{"name": "wrap", "code": "RAW_ARGS = True\ndef wrap(*args): return args[0]"}]
+    obj = {"text": "modeled, printed separately and assembled.", "n": 1}
+    out = resolve_str("{{wrap({{var:o}})}}", var_store={"o": obj}, custom_scripts=scripts)
+    assert isinstance(out, str)
+    assert json.loads(out) == obj
+    assert "modeled, printed" in out
+
+
+def test_raw_args_two_vars_with_separator():
+    """校验链实际写法：两个 JSON 变量用分隔标记隔开进同一个 RAW_ARGS 函数。
+
+    注意分隔符常量必须定义在函数内：沙箱 exec 的模块级变量落在 local_vars，
+    函数体查全局走 safe_globals，模块级常量会 NameError。
+    """
+    import json
+    from skills.param_resolver import resolve_str
+    code = (
+        "RAW_ARGS = True\n"
+        "def bundle(*args):\n"
+        "    SEP = '@@SPLIT@@'\n"
+        "    head, tail = args[0].split(SEP, 1)\n"
+        "    return json.dumps({'case': json.loads(head), 'generated': json.loads(tail)}, ensure_ascii=False)\n"
+    )
+    scripts = [{"name": "bundle", "code": code}]
+    case = {"caseId": "c1", "title": "A, B"}
+    gen = {"seo_title": "x | y", "summary": "modeled, printed"}
+    out = resolve_str("{{bundle({{var:c}}@@SPLIT@@{{var:g}})}}",
+                      var_store={"c": case, "g": gen}, custom_scripts=scripts)
+    assert json.loads(out) == {"case": case, "generated": gen}

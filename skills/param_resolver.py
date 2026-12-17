@@ -244,6 +244,11 @@ def _exec_custom_fn_core(fn_name: str, raw_args: str, custom_scripts: List[Dict]
 
     args = [a.strip() for a in raw_args.split(',') if a.strip()] if raw_args.strip() else []
     code = script.get('code', '')
+    # RAW_ARGS 原始入参模式：脚本源码声明 RAW_ARGS = True 时整串传入不拆逗号。
+    # 长 JSON 入参被逗号拆碎再 strip 拼回会丢掉字符串值里「逗号后的空格」，
+    # 校验器一类要精确数字符的场景会被改坏文本；声明后 args=[整串原文]。
+    if re.search(r'^\s*RAW_ARGS\s*=\s*True\b', code, re.M):
+        args = [raw_args] if raw_args.strip() else []
 
     # 允许脚本函数内部 import 的安全模块白名单（禁止 os 防止 RCE）
     import builtins
