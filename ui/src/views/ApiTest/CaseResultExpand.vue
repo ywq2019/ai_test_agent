@@ -4,6 +4,16 @@
       <strong>请求URL：</strong><code style="flex:1;word-break:break-all;margin-right:8px;font-size:12px">{{ row.url }}</code>
       <el-button size="small" text @click="copyCurlCommand(row)" style="flex-shrink:0;font-size:11px;padding:0 4px;height:20px">复制</el-button>
     </div>
+    <div v-if="requestBodyText" style="margin-bottom:8px">
+      <div style="display:flex;align-items:center;gap:6px;margin-bottom:5px">
+        <strong style="font-size:12px;color:#555">请求参数</strong>
+        <span style="background:#f0f5ff;color:#2f54eb;border-radius:3px;padding:0 5px;font-size:11px;line-height:18px">{{ bodyTypeLabel }}</span>
+        <span v-if="row.body_type === 'multipart'" style="font-size:11px;color:#999">文件字段为附件库引用，发送时替换为真实字节</span>
+        <el-button size="small" text style="margin-left:auto;height:18px;font-size:11px;color:#999;padding:0"
+          @click="copyResponseText(requestBodyText)">复制</el-button>
+      </div>
+      <pre class="response-preview-code request-body-code" v-html="formatResponsePreview(requestBodyText)"></pre>
+    </div>
     <div v-if="row.assertions?.length" style="margin-bottom:8px">
       <div style="font-weight:500;font-size:12px;color:#555;margin-bottom:5px">断言结果</div>
       <div class="assertion-list">
@@ -109,6 +119,7 @@
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   matchTypeLabel, varRef, setupStatusText,
@@ -116,11 +127,27 @@ import {
 } from './resultFormat'
 
 // 单条接口执行/报告结果对象：字段由执行器返回并原样入库，
-// 包含 url / method / body / body_type / assertions / setup_results /
+// 包含 url / method / body / body_raw / body_type / assertions / setup_results /
 // poll / extracted_vars / response_preview / status / error 等。
-defineProps({
+const props = defineProps({
   row: { type: Object, required: true },
 })
+
+// 请求参数展示文本：取变量替换后实际发送的内容。
+// raw 类型的文本在 body_raw（body 为空）；json/form/multipart 在 body。
+// GET/DELETE 无请求体时为空不展示，query 参数已拼在请求 URL 里。
+const requestBodyText = computed(() => {
+  const row = props.row
+  if (row.body_type === 'raw') return row.body_raw || ''
+  const b = row.body
+  if (b === null || b === undefined || b === '') return ''
+  if (typeof b === 'object') return JSON.stringify(b)
+  return String(b)
+})
+
+const bodyTypeLabel = computed(() => ({
+  json: 'JSON', form: 'Form', raw: 'Raw', multipart: 'Multipart',
+}[props.row.body_type] || props.row.body_type || 'JSON'))
 
 const copyResponseText = (text) => {
   navigator.clipboard.writeText(text).then(() => ElMessage.success('已复制')).catch(() => ElMessage.error('复制失败'))
@@ -235,6 +262,9 @@ const copyCurlCommand = (row) => {
   font-size: 11px;
   font-style: italic;
 }
+
+/* 请求参数代码块：长 prompt 文本限高滚动，避免把断言/响应区挤到屏外 */
+.response-preview-code.request-body-code { max-height: 300px; }
 
 /* 响应内容代码块 */
 .response-preview-code {

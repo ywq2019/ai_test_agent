@@ -730,6 +730,8 @@ class ApiExecutor:
                 "method": method,
                 "url": full_url,
                 "body": body,
+                # raw 类型的实际发送文本在 body_raw 里（body 为空），报告展示请求参数要用
+                "body_raw": body_raw,
                 "body_type": body_type,
                 "status_code": resp.status_code,
                 "duration_ms": duration_ms,
@@ -747,6 +749,7 @@ class ApiExecutor:
                 "method": method,
                 "url": full_url,
                 "body": body,
+                "body_raw": body_raw,
                 "body_type": body_type,
                 "status_code": None,
                 "duration_ms": int((time.time() - t0) * 1000),
