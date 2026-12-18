@@ -290,14 +290,6 @@
                       <span style="font-size:12px;color:#c0c4cc">靶接口限流时请调小</span>
                     </div>
                   </el-alert>
-                  <!-- 环境切换（有多环境配置时显示） -->
-                  <el-select v-if="currentProject?.environments?.length"
-                    v-model="selectedEnv" clearable placeholder="默认环境"
-                    size="small" style="width:100%;margin-bottom:8px">
-                    <el-option label="默认环境" value="" />
-                    <el-option v-for="env in currentProject.environments" :key="env.name"
-                      :label="`${env.name}：${env.base_url}`" :value="env.name" />
-                  </el-select>
                   <el-button type="success" :icon="VideoPlay" style="width:100%;height:38px;font-size:14px"
                     @click="executeSelected" :disabled="selectedUnitCases.length === 0" :loading="executing">
                     {{ executing ? '执行中...' : `执行选中 (${selectedUnitCases.length})` }}
@@ -1665,7 +1657,6 @@ onBeforeUnmount(() => { stopGenPoll(); stopExecPoll() })
 
 // ── 单测执行 ──
 const executing = ref(false)
-const selectedEnv = ref('')  // 执行时选择的环境名，空=使用项目默认 Base URL
 const rowConcurrency = ref(3)  // CSV 行间并发：行内下游链仍串跑，行与行无依赖可并行
 const importing = ref(false)
 
@@ -2600,12 +2591,7 @@ const executeSelected = async () => {
     return
   }
   try {
-    // 若选择了非默认环境，传入 env_base_url 覆盖项目 Base URL
-    const envObj = selectedEnv.value
-      ? (currentProject.value.environments || []).find(e => e.name === selectedEnv.value)
-      : null
     const payload = { case_ids: ids }
-    if (envObj?.base_url) payload.env_base_url = envObj.base_url
     // 绑了数据集才传行间并发：普通批量执行仍是批次共享变量的串行语义
     if (boundSelectedCases.value.length) payload.row_concurrency = rowConcurrency.value
     const res = await apiTestApi.executeCases(currentProject.value.id, payload)
