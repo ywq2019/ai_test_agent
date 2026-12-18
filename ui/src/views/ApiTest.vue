@@ -342,10 +342,8 @@
                   <div class="stat-label">失败</div>
                 </div>
                 <div class="unit-stat-card stat-rate">
-                  <el-progress type="circle" :percentage="Number(execSummary.pass_rate)"
-                    :stroke-width="6" :width="58"
-                    :status="execSummary.pass_rate >= 100 ? 'success' : execSummary.failed > 0 ? 'exception' : ''" />
-                  <div class="stat-label" style="margin-top:5px">通过率</div>
+                  <div class="stat-num" :style="execSummary.failed > 0 ? 'color:#f56c6c' : 'color:#52c41a'">{{ execSummary.pass_rate }}%</div>
+                  <div class="stat-label">通过率</div>
                 </div>
               </div>
 
@@ -3388,9 +3386,6 @@ watch(activeTab, (tab) => {
 .stat-total .stat-num  { color: #303133; }
 .stat-passed .stat-num { color: #52c41a; }
 .stat-failed .stat-num { color: #f56c6c; }
-.stat-rate {
-  flex: 1.3;
-}
 
 /* ── 单测结果表 ── */
 .unit-result-wrap {
