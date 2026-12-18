@@ -1323,6 +1323,10 @@ async function selectPlan(id) {
   activePlanId.value = id
   stepLogs.value = []     // 清空上一个计划的执行日志
   executionProgress.value = { current: 0, total: 0, currentName: '', failed: 0, passed: 0 }
+  // 执行监控态按计划隔离：不清的话切到未在跑的计划会继承上一个计划的"执行中"标记
+  running.value = false
+  clearRunningTimer()
+  stopPlanPoll()          // 停旧计划的轮询；新计划若在跑由 resumePlanExec 重新接上
   await loadPlanDetail(id)
   await loadPlanReports(id)
   activeTab.value = 'steps'
@@ -1518,7 +1522,13 @@ function clearRunningTimer() {
   if (runningTimer) { clearTimeout(runningTimer); runningTimer = null }
 }
 
-function forceResetRunning() {
+async function forceResetRunning() {
+  const pid = activePlanId.value
+  let abortOk = false
+  if (pid) {
+    // 请求后端真中止：执行在最近步骤/段边界停下并按 aborted 收尾
+    try { await api.post(`/test-plans/${pid}/abort`); abortOk = true } catch { abortOk = false }
+  }
   running.value = false
   clearRunningTimer()
   stopPlanPoll()
@@ -1529,7 +1539,9 @@ function forceResetRunning() {
       l.rowDone = l.rowTotal || 1
     }
   })
-  ElMessage.info('已强制停止等待，执行可能仍在后台运行')
+  ElMessage.info(abortOk
+    ? '已发送中止请求：执行将在最近步骤边界停止并按中止收尾'
+    : '已强制停止等待（该执行已结束或后端未受理中止）')
   loadPlans()
   if (activePlanId.value) loadPlanDetail(activePlanId.value)
 }
@@ -1577,7 +1589,9 @@ function finishPlanExec(summary, notify = true) {
   })
   if (notify) {
     if (summary.aborted) {
-      ElMessage.error('执行异常中断：' + (summary.error || '请检查后端日志'))
+      ElMessage.error(summary.status === 'aborted' && !summary.error
+        ? '执行已中止：未执行步骤记为跳过'
+        : '执行异常中断：' + (summary.error || '请检查后端日志'))
     } else {
       const ok = summary.status === 'passed'
       ElMessage[ok ? 'success' : 'error'](
@@ -1603,14 +1617,14 @@ function startPlanPoll(pid) {
     if (activePlanId.value !== pid) { stopPlanPoll(); return }
     if (s.status === 'running') {
       applyPlanSnapshot(s)
-    } else if (s.status === 'done' || s.status === 'failed') {
+    } else if (s.status === 'done' || s.status === 'failed' || s.status === 'aborted') {
       // 先把面板对齐到最终快照再走统一完成出口，最后一步才不会误标 skipped
       applyPlanSnapshot(s)
       finishPlanExec({
         total: s.total ?? s.total_runs ?? 0,
         passed: s.passed ?? 0, failed: s.failed ?? 0, pass_rate: s.pass_rate ?? 0,
         status: s.result_status || (s.failed ? 'failed' : 'passed'),
-        aborted: s.status === 'failed', error: s.error,
+        aborted: s.status !== 'done', error: s.error,
       })
     } else {
       // idle：快照已被清理（服务重启 / 保留期过），停止等待
@@ -1637,14 +1651,14 @@ async function resumePlanExec(pid) {
     applyPlanSnapshot(s)
     startRunningTimer()
     startPlanPoll(pid)
-  } else if (s.status === 'done' || s.status === 'failed') {
+  } else if (s.status === 'done' || s.status === 'failed' || s.status === 'aborted') {
     // 离开期间跑完了：静默把面板补到终态并刷新报告，不弹提示
     applyPlanSnapshot(s)
     finishPlanExec({
       total: s.total ?? s.total_runs ?? 0,
       passed: s.passed ?? 0, failed: s.failed ?? 0, pass_rate: s.pass_rate ?? 0,
       status: s.result_status || (s.failed ? 'failed' : 'passed'),
-      aborted: s.status === 'failed', error: s.error,
+      aborted: s.status !== 'done', error: s.error,
     }, false)
   }
   // idle：没有执行记录，保持步骤表

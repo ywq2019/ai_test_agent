@@ -32,6 +32,7 @@ router = APIRouter()
 _plan_exec_tasks: dict[int, dict] = {}
 _PLAN_DONE_KEEP_SECS = 600     # 结束后保留 10 分钟，给回到页面的人补看进度
 _PLAN_STALE_SECS = 15 * 60     # running 但 15 分钟没任何进度 → 视为已死（单步含轮询最长也就分钟级）
+_plan_abort: set = set()       # 用户中止标记：执行循环在步骤边界检查，命中则剩余步骤记 skipped 并按 aborted 收尾
 
 
 def _plan_task_start(plan_id: int, total_steps: int, total_runs: int, steps_meta: list):
@@ -413,6 +414,24 @@ async def run_test_plan(
     background_tasks.add_task(_execute_plan_bg, plan_id, executed_by=current_user.username,
                               row_concurrency=row_concurrency)
     return {"message": "测试计划已开始执行", "plan_id": plan_id}
+
+
+@router.post("/test-plans/{plan_id}/abort")
+async def abort_test_plan(
+    plan_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """请求中止正在运行的计划执行：在最近的步骤/段边界停止，剩余记 skipped，按 aborted 收尾。"""
+    plan = (await db.execute(select(TestPlan).where(TestPlan.id == plan_id))).scalar_one_or_none()
+    if not plan:
+        raise HTTPException(status_code=404, detail="测试计划不存在")
+    await check_access(db, plan, current_user, "测试计划")
+    task = _plan_exec_tasks.get(plan_id)
+    if not task or task.get("status") != "running":
+        raise HTTPException(status_code=409, detail="该计划当前没有正在运行的执行")
+    _plan_abort.add(plan_id)
+    return {"message": "中止请求已接受，执行将在最近步骤边界停止并按 aborted 收尾"}
 
 
 # ── CI/CD Webhook 触发 ────────────────────────────────────────────────────────
@@ -871,6 +890,8 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
                 for j in chain:
                     step_row_total[j] = _n
         total_runs = sum(step_row_total)
+        # 新一轮执行清掉旧的中止标记，避免上次中止影响本次
+        _plan_abort.discard(plan_id)
         # 登记执行状态：切菜单再回来时靠 exec-status 把进度接回来
         _plan_task_start(plan_id, total_steps, total_runs, [
             {"case_name": (cases_plain.get(s["case_id"]) or {}).get("name", ""),
@@ -937,6 +958,23 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
             st, sc = steps_plain[j], step_ctxs[j]
             case_dict = sc["case"]
             row_total = step_row_total[j]
+            if plan_id in _plan_abort:
+                # 已请求中止：未开跑的段/步记 skipped 并推进进度，保证收尾能到 100%
+                slot.append({"step": j + 1, "case_id": st["case_id"],
+                             "case_name": (case_dict or {}).get("name") or f"[用例#{st['case_id']}]",
+                             "status": "skipped", "error": "已中止，未执行",
+                             "duration_ms": 0, "assertions": [], "extracted_vars": {},
+                             "response_preview": "",
+                             "row_index": ri if row is not None else None,
+                             "row_total": n_rows if row is not None else None,
+                             "dataset_id": ds_id if row is not None else None,
+                             "_csv_row": row})
+                _plan_task_step(plan_id, j + 1, status="skipped", error="已中止，未执行",
+                                rowDone=row_total, rowTotal=row_total)
+                done_runs += 1
+                _plan_task_update(plan_id, done_runs=done_runs,
+                                  percent=int(done_runs / total_runs * 100) if total_runs else 100)
+                return
             if case_dict is None:
                 # 用例已删：记 skipped（旧行为不推 WS，前端靠 plan_done 兑底），
                 # 但计入 done_runs，进度才能到 100
@@ -1056,7 +1094,8 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
         total       = len(step_results)
         failed_count = total - passed
         pass_rate   = round(passed / total * 100, 1) if total else 0
-        final_status = "passed" if failed_count == 0 else "failed"
+        aborted = aborted or plan_id in _plan_abort   # 用户中止：未跑步骤已记 skipped，按 aborted 收尾
+        final_status = "aborted" if aborted else ("passed" if failed_count == 0 else "failed")
 
         async with _session_maker() as db:
             try:
@@ -1075,13 +1114,16 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
             await db.commit()
             await db.refresh(report)
             report_id = report.id
-        # 跑完了（无论有没有失败行）都记 done，附带汇总供回到页面的人补看结果
-        _plan_task_finish(plan_id, "done", total=total, passed=passed, failed=failed_count,
+        # 跑完了（无论有没有失败行）都记 done，附带汇总供回到页面的人补看结果；中止记 aborted
+        _plan_task_finish(plan_id, "aborted" if aborted else "done",
+                          total=total, passed=passed, failed=failed_count,
                           pass_rate=pass_rate, report_id=report_id, result_status=final_status)
+        _plan_abort.discard(plan_id)
 
     except Exception as e:
         logger.error(f"[plan_exec] 计划 {plan_id} 执行异常: {e}", exc_info=True)
         aborted = True
+        _plan_abort.discard(plan_id)
         # 中途异常也把已跑完的段拉平进明细，plan_done / 通知不丢部分结果
         step_results = [e2 for sl in slot_results for e2 in (sl or [])]
         _plan_task_finish(plan_id, "failed", error=str(e))
@@ -1101,7 +1143,8 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
     pass_rate   = round(passed / total * 100, 1) if total else 0
     await ws_manager.broadcast_to_workspace({"type": "plan_done", "plan_id": plan_id, "plan_name": plan_name, "report_id": report_id,
                                     "total": total, "passed": passed, "failed": failed_count,
-                                    "pass_rate": pass_rate, "status": final_status}, plan_workspace_id)
+                                    "pass_rate": pass_rate, "status": final_status,
+                                    "aborted": aborted}, plan_workspace_id)
 
     # CI/CD 回调：执行完成后向 callback_url 发送 POST 通知
     if callback_url:
