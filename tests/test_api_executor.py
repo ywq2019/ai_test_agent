@@ -25,6 +25,20 @@ def _executor():
     return ApiExecutor()
 
 
+def test_jsonpath_get_strips_markdown_code_fences():
+    """模型把 JSON 包进 ```json 围栏时，下钻断言仍应可用（实测事故回归）。"""
+    ex = _executor()
+    fenced = '```json\n{"pass": true, "field_results": {}}\n```'
+    assert ex._jsonpath_get({"result": {"content": fenced}}, "$.result.content.pass") is True
+    # 干净 JSON 串语义不变
+    assert ex._jsonpath_get({"result": {"content": '{"pass": false}'}}, "$.result.content.pass") is False
+    # 不钻取时仍返回原字符串（变量提取语义不变）
+    assert ex._jsonpath_get({"result": {"content": fenced}}, "$.result.content") == fenced
+    # 非 JSON 字符串保持"路径不存在"语义
+    with pytest.raises(TypeError):
+        ex._jsonpath_get({"result": {"content": "hello"}}, "$.result.content.pass")
+
+
 # ── _flexible_equal ───────────────────────────────────────────────────────────
 
 def test_flexible_equal_exact():

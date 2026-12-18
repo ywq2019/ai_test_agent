@@ -1105,8 +1105,16 @@ class ApiExecutor:
             # 仅在需要继续下钻时才解包，$.result.content 本身仍返回原字符串，
             # 变量提取语义不变；非 JSON 字符串保持原 TypeError 路径不存在语义
             if isinstance(cur, str):
+                s = cur.strip()
+                # 容忍模型把 JSON 包进 Markdown 代码围栏（```json ... ```）：
+                # 先剥围栏再解析，否则围栏串 json.loads 失败会把格式瑕疵放大成"路径不存在"
+                if s.startswith("```"):
+                    s = s.strip("`")
+                    if s[:4].lower() == "json":
+                        s = s[4:]
+                    s = s.strip()
                 try:
-                    cur = _json.loads(cur)
+                    cur = _json.loads(s)
                 except (ValueError, TypeError):
                     raise TypeError(f"字符串节点无法下钻 {part}")
             if "[" in part:
