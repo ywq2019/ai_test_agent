@@ -168,6 +168,9 @@ class ApiCase(Base):
     # 模块内手动排序序号：NULL=从未排过序（按 created_at 排在已排序用例之后），
     # 重排时后端按项目全量写连续序号；新建用例保持 NULL 自然追加到末尾
     sort_order = Column(Integer, nullable=True)
+    # 用例级环境绑定：值为项目 environments 里的 name，执行时该用例单独走对应 base_url；
+    # NULL/空=跟随项目默认（或执行时批次选择的环境）
+    env_name = Column(String(100), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -467,6 +470,7 @@ async def init_database():
         "ALTER TABLE api_cases ADD COLUMN body_type VARCHAR(20) DEFAULT 'json'",
         "ALTER TABLE api_cases ADD COLUMN body_raw TEXT",
         "ALTER TABLE api_cases ADD COLUMN var_extracts JSON",
+        "ALTER TABLE api_cases ADD COLUMN env_name VARCHAR(100)",
         "ALTER TABLE global_variables ADD COLUMN source_project VARCHAR(255) DEFAULT ''",
         "ALTER TABLE api_projects ADD COLUMN setup_cases JSON",
         "ALTER TABLE api_projects ADD COLUMN auth_error_patterns JSON",

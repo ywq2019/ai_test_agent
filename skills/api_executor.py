@@ -180,6 +180,10 @@ def build_downstream_chain(cases: List[Dict], root_id: int) -> List[Dict]:
 
 class ApiExecutor:
 
+    # 用例级环境绑定：{环境名: base_url}，execute_cases 入口按项目 environments 填充；
+    # 用例 env_name 命中时该用例单独走对应 base_url，未命中回落到批次/项目 base_url
+    _env_map: Dict[str, str] = {}
+
     def _build_client(self, project: Dict):
         """按项目配置创建 httpx AsyncClient（代理 + hosts 映射 + 跳过证书校验）。"""
         import httpx
@@ -425,6 +429,10 @@ class ApiExecutor:
         auth_headers = self.build_auth_headers(project)
         global_headers = project.get("global_headers") or {}
         base_url = (project.get("base_url") or "").rstrip("/")
+        self._env_map = {
+            (e.get("name") or ""): (e.get("base_url") or "").rstrip("/")
+            for e in (project.get("environments") or []) if e.get("name")
+        }
         project_name = project.get("name", "")
         setup_cases = project.get("setup_cases") or []
         auth_error_patterns = project.get("auth_error_patterns") or []
@@ -556,6 +564,10 @@ class ApiExecutor:
         # 以故必须 _as_str 统一转字符串再拼接。
         _path = _as_str(resolve_str(case.get("path") or "/", var_store, custom_scripts), "/")
         _base = _as_str(resolve_str(base_url, var_store, custom_scripts), "")
+        # 用例级环境绑定优先：该用例单独走项目 environments 里配置的 base_url
+        _env_base = (self._env_map or {}).get(case.get("env_name") or "", "")
+        if _env_base:
+            _base = _env_base
         url = _base + _path
 
         # 用例级超时：timeout_ms 字段覆盖 client 默认值

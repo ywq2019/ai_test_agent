@@ -47,6 +47,13 @@
             </el-select>
           </el-form-item>
         </el-col>
+        <el-col :span="8" v-if="environments.length">
+          <el-form-item label="执行环境">
+            <el-select v-model="form.env_name" clearable placeholder="跟随项目默认" style="width:100%">
+              <el-option v-for="env in environments" :key="env.name" :label="env.name" :value="env.name" />
+            </el-select>
+          </el-form-item>
+        </el-col>
         <el-col :span="8">
           <el-form-item label="超时(ms)">
             <el-input-number v-model="form.timeout_ms" :min="500" :max="300000" :step="1000"
@@ -485,6 +492,7 @@ const props = defineProps({
   workspaceId: { type: Number, default: null },   // 附件库鉴权需要（非 admin 必传）
   fnList: { type: Array, default: () => [] },
   moduleList: { type: Array, default: () => [] },  // 当前项目已有的模块列表
+  environments: { type: Array, default: () => [] },  // 项目多环境 [{name, base_url}]，用例可单独绑定
 })
 
 const emit = defineEmits(['update:modelValue', 'saved'])
@@ -526,6 +534,7 @@ const _defaultForm = () => ({
   dataset_id: null,
   poll: _defaultPoll(),
   timeout_ms: null,
+  env_name: '',
   _prevBodyType: 'json',
 })
 
@@ -790,6 +799,7 @@ const handleOpen = async () => {
         max_wait_ms: c.poll_config.max_wait_ms || 30000,
       } : _defaultPoll(),
       _prevBodyType: bt,
+      env_name: c.env_name || '',
     })
     if (!form.headersRows.length) form.headersRows.push({ key: '', value: '' })
     if (!form.paramsRows.length) form.paramsRows.push({ key: '', value: '' })
@@ -921,6 +931,8 @@ const handleSave = async () => {
       : null,
     // 数据集绑定：清空时下发 null 解除绑定，复制场景也能原样带上
     dataset_id: form.dataset_id || null,
+    // 用例级环境绑定：清空时下发 null 解除，执行时回落到批次/项目环境
+    env_name: form.env_name || null,
   }
   try {
     let result

@@ -258,6 +258,7 @@ def _case_dict(c: ApiCase) -> dict:
         "dataset_id": c.dataset_id,  # 默认数据集，不传文件也能跑数据驱动
         "setup_cases": _clean_setup_list(c.setup_cases),  # 用例级前置，执行本条前先跑这些
         "poll_config": c.poll_config,  # 轮询等待配置（异步任务查询结果接口用）
+        "env_name": c.env_name or "",  # 用例级环境绑定（空=跟随项目/批次环境）
         "created_at": c.created_at.isoformat() if c.created_at else "",
     }
 
@@ -627,6 +628,7 @@ async def create_api_case(data: dict, db: AsyncSession = Depends(get_db),
         dataset_id=data.get("dataset_id"),
         setup_cases=_clean_setup_list(data.get("setup_cases")),
         poll_config=data.get("poll_config"),
+        env_name=data.get("env_name") or None,
     )
     db.add(case)
     await db.commit()
@@ -648,7 +650,7 @@ async def update_api_case(case_id: int, data: dict, db: AsyncSession = Depends(g
     await check_access(db, proj, current_user, "接口项目")
     for field in ("name", "module", "method", "path", "headers", "params", "body", "body_type",
                   "body_raw", "assertions", "var_extracts", "priority", "enabled", "description",
-                  "timeout_ms", "dataset_id", "setup_cases", "poll_config"):
+                  "timeout_ms", "dataset_id", "setup_cases", "poll_config", "env_name"):
         if field == "setup_cases" and field in data:
             # 自己不能是自己的前置：真跑起来就是无条件多打一次同一个接口，
             # 而且看起来像“前置失败”很难查，这里直接静剔掉自己的引用
@@ -1024,6 +1026,7 @@ async def import_cases(
             assertions=c.get("assertions"),
             var_extracts=c.get("var_extracts"),
             poll_config=c.get("poll_config"),
+            env_name=c.get("env_name") or None,
             setup_cases=None,
             priority=c.get("priority", "P1"),
             description=c.get("description", ""),

@@ -155,6 +155,7 @@
                       </template>
                       <el-tag size="small" type="warning" effect="plain" style="margin-left:6px;flex-shrink:0">前置 {{ row.setup_cases.length }}</el-tag>
                     </el-tooltip>
+                    <el-tag v-if="row.env_name" size="small" type="success" effect="plain" style="margin-left:6px;flex-shrink:0">{{ row.env_name }}</el-tag>
                     <span style="font-size:11px;color:#c0c4cc;margin-left:6px">{{ row.path }}</span>
                   </div>
                 </template>
@@ -1256,6 +1257,7 @@ async def create_order(user_id: int, product_id: int, quantity: int):
       :workspace-id="wsStore.currentId"
       :fn-list="builtinFnList"
       :module-list="existingModules"
+      :environments="currentProject?.environments || []"
       @saved="onCaseSaved"
     />
 
