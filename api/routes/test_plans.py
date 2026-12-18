@@ -835,7 +835,8 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
                 projects_plain = {p.id: {"id": p.id, "name": p.name, "base_url": p.base_url or "",
                                           "auth_type": p.auth_type or "none", "auth_config": p.auth_config or {},
                                           "global_headers": p.global_headers or {},
-                                          "proxy_url": p.proxy_url or "", "hosts_map": p.hosts_map or ""}
+                                          "proxy_url": p.proxy_url or "", "hosts_map": p.hosts_map or "",
+                                          "environments": p.environments or []}
                                   for p in projs}
             case_ids = [s["case_id"] for s in steps_plain]
             cases_rows = (await db.execute(_sel(ApiCase).where(ApiCase.id.in_(case_ids)))).scalars().all()
@@ -908,9 +909,19 @@ async def _execute_plan_bg(plan_id: int, callback_url: Optional[str] = None, exe
         for st in steps_plain:
             proj = projects_plain.get(st["case_project_id"], {})
             effective_proxy = plan_proxy_url or proj.get("proxy_url", "")
+            # 用例级环境绑定：env_name 命中项目 environments 时该步单独走对应 base_url
+            # （单测执行走 executor._env_map，计划路径在此解析，两侧同口径）
+            _case_obj = cases_plain.get(st["case_id"])
+            _env_base = ""
+            _env_name = (_case_obj or {}).get("env_name") or ""
+            if _env_name:
+                for _e in (proj.get("environments") or []):
+                    if _e.get("name") == _env_name:
+                        _env_base = (_e.get("base_url") or "").rstrip("/")
+                        break
             step_ctxs.append({
-                "case": cases_plain.get(st["case_id"]),
-                "base_url": (proj.get("base_url", "") or "").rstrip("/"),
+                "case": _case_obj,
+                "base_url": _env_base or (proj.get("base_url", "") or "").rstrip("/"),
                 "auth_headers": executor.build_auth_headers(proj) if proj else {},
                 "global_headers": proj.get("global_headers") or {},
                 "project_name": proj.get("name", ""),

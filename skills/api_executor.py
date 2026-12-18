@@ -408,6 +408,8 @@ class ApiExecutor:
             "priority": case.priority, "enabled": case.enabled,
             "description": case.description or "",
             "dataset_id": case.dataset_id,
+            # 用例级环境绑定：计划/前置路径按它解析 base_url（与单测执行同口径）
+            "env_name": case.env_name or "",
             # 用例级超时与轮询等待：计划/前置路径也走 _run_case，
             # 缺这两项会让配了轮询的异步接口只发一次请求就往下走（与单条执行不一致）
             "timeout_ms": case.timeout_ms,
